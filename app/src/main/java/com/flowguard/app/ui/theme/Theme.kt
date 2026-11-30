@@ -34,6 +34,7 @@ object FlowGuardColors {
     val AmberSoft = Color(0xFFFF9B7A)
     val AmberGlow = Color(0x45FF7043)
 
+    val CyberBlue = Color(0xFF1A237E)
     val CyberBlueGlow = Color(0x44283593)
     val WarpCyan = Color(0xFF38BDF8)
     val WarpGlow = Color(0x3A38BDF8)

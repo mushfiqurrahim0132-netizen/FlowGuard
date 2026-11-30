@@ -12,6 +12,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
@@ -99,7 +100,8 @@ data class FlowGuardConfig(
     val encryptionEnabled: Boolean = false,
     val encryptionMode: EncryptionMode = EncryptionMode.WARP_AUTO,
     val warpCredentials: WarpCredentials = WarpCredentials(),
-    val customWireGuard: CustomWireGuardConfig = CustomWireGuardConfig()
+    val customWireGuard: CustomWireGuardConfig = CustomWireGuardConfig(),
+    val autoStartOnBoot: Boolean = false
 )
 
 class RulesRepository private constructor(private val context: Context) {
@@ -115,6 +117,7 @@ class RulesRepository private constructor(private val context: Context) {
         val ENCRYPTION_MODE = stringPreferencesKey("encryption_mode")
         val WARP_CREDS_JSON = stringPreferencesKey("warp_creds_json")
         val CUSTOM_WG_JSON = stringPreferencesKey("custom_wg_json")
+        val AUTO_START_ON_BOOT = booleanPreferencesKey("auto_start_on_boot")
         val USAGE_EPOCH_DAY = longPreferencesKey("usage_epoch_day")
         val USAGE_WIFI_RX = longPreferencesKey("usage_wifi_rx")
         val USAGE_WIFI_TX = longPreferencesKey("usage_wifi_tx")
@@ -149,9 +152,10 @@ class RulesRepository private constructor(private val context: Context) {
             encryptionEnabled = prefs[Keys.ENCRYPTION_ENABLED] ?: false,
             encryptionMode = mode,
             warpCredentials = parseWarpCredentials(prefs[Keys.WARP_CREDS_JSON]),
-            customWireGuard = parseCustomWireGuard(prefs[Keys.CUSTOM_WG_JSON])
+            customWireGuard = parseCustomWireGuard(prefs[Keys.CUSTOM_WG_JSON]),
+            autoStartOnBoot = prefs[Keys.AUTO_START_ON_BOOT] ?: false
         )
-    }
+    }.distinctUntilChanged()
 
     val dailyUsageFlow: Flow<DailyUsageStats> = safePreferences.map { prefs ->
         val today = LocalDate.now().toEpochDay()
@@ -167,7 +171,7 @@ class RulesRepository private constructor(private val context: Context) {
                 mobileTxBytes = prefs[Keys.USAGE_MOBILE_TX] ?: 0L
             )
         }
-    }
+    }.distinctUntilChanged()
 
     val monthlyUsageHistoryFlow: Flow<List<DailyUsageStats>> = safePreferences.map { prefs ->
         val today = LocalDate.now().toEpochDay()
@@ -191,7 +195,7 @@ class RulesRepository private constructor(private val context: Context) {
         map.values
             .filter { it.dateEpochDay >= cutoffDay && it.totalBytes > 0L }
             .sortedByDescending { it.dateEpochDay }
-    }
+    }.distinctUntilChanged()
 
     // Updating speed limits NEVER auto-enables VPN/Encryption
     suspend fun updateGlobalLimits(limits: GlobalLimits) {
@@ -222,6 +226,14 @@ class RulesRepository private constructor(private val context: Context) {
             } else {
                 current[sanitized.packageName] = sanitized
             }
+            prefs[Keys.APP_RULES_JSON] = serializeAppRules(current.values)
+        }
+    }
+
+    suspend fun removeAppRule(packageName: String) {
+        context.dataStore.edit { prefs ->
+            val current = parseAppRules(prefs[Keys.APP_RULES_JSON]).toMutableMap()
+            current.remove(packageName)
             prefs[Keys.APP_RULES_JSON] = serializeAppRules(current.values)
         }
     }
@@ -276,6 +288,12 @@ class RulesRepository private constructor(private val context: Context) {
                 put("dns", cfg.dnsServer.trim())
                 put("mtu", cfg.mtu.coerceIn(1200, 1420))
             }.toString()
+        }
+    }
+
+    suspend fun setAutoStartOnBoot(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.AUTO_START_ON_BOOT] = enabled
         }
     }
 

@@ -3,14 +3,11 @@ package com.flowguard.app.ui.screens
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.util.LruCache
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -41,6 +38,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -70,44 +68,41 @@ import com.flowguard.app.data.AppRule
 import com.flowguard.app.data.FlowGuardConfig
 import com.flowguard.app.data.RulesRepository
 import com.flowguard.app.ui.components.DeveloperFooterBadge
+import com.flowguard.app.ui.components.FastGlassListRowCard
+import com.flowguard.app.ui.components.FastGlassToggleSwitch
 import com.flowguard.app.ui.components.GlassTickSlider
-import com.flowguard.app.ui.components.GlassToggleSwitch
 import com.flowguard.app.ui.components.MAX_SLIDER_KBPS
-import com.flowguard.app.ui.components.SmokedGlassCard
 import com.flowguard.app.ui.components.formatSpeedCapLabel
 import com.flowguard.app.ui.components.glassPressScale
 import com.flowguard.app.ui.theme.FlowGuardColors
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private object AppIconCache {
-    private val cache = LruCache<String, ImageBitmap>(512)
+    private val cache = LruCache<String, ImageBitmap>(300)
+
     fun get(pkg: String): ImageBitmap? = synchronized(cache) { cache.get(pkg) }
-    fun put(pkg: String, bmp: ImageBitmap) {
-        synchronized(cache) { cache.put(pkg, bmp) }
+
+    fun getOrLoad(pm: PackageManager, pkg: String): ImageBitmap? {
+        get(pkg)?.let { return it }
+        return try {
+            val bmp = pm.getApplicationIcon(pkg)
+                .toBitmap(width = 72, height = 72)
+                .asImageBitmap()
+            synchronized(cache) { cache.put(pkg, bmp) }
+            bmp
+        } catch (_: Throwable) {
+            null
+        }
     }
 }
 
+@Immutable
 private data class InstalledAppItem(
     val packageName: String,
-    val appName: String,
-    // Pre-lowercased once at load time so search/sort never allocate per keystroke.
-    val nameLower: String = appName.lowercase(),
-    val pkgLower: String = packageName.lowercase()
+    val appName: String
 )
-
-private fun loadAppIcon(pm: PackageManager, pkg: String): ImageBitmap? {
-    AppIconCache.get(pkg)?.let { return it }
-    return try {
-        val bmp = pm.getApplicationIcon(pkg).toBitmap(width = 84, height = 84).asImageBitmap()
-        AppIconCache.put(pkg, bmp)
-        bmp
-    } catch (_: Throwable) {
-        null
-    }
-}
 
 @Composable
 fun AppListScreen(
@@ -125,38 +120,48 @@ fun AppListScreen(
     var expandedPkg by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(packageManager) {
-        installedApps = withContext(Dispatchers.IO) {
+        val loaded = withContext(Dispatchers.IO) {
             loadUserApps(packageManager, context.packageName)
         }
+        installedApps = loaded
         isLoading = false
-    }
-
-    // Warm the icon cache in the background so fast scrolling never waits on icon decoding.
-    LaunchedEffect(installedApps) {
-        if (installedApps.isEmpty()) return@LaunchedEffect
+        // Warm up AppIconCache gently in background so fast flings hit RAM immediately with zero stutter
         withContext(Dispatchers.IO) {
-            for (app in installedApps) {
-                ensureActive()
-                if (AppIconCache.get(app.packageName) == null) {
-                    loadAppIcon(packageManager, app.packageName)
+            for (item in loaded) {
+                if (AppIconCache.get(item.packageName) == null) {
+                    AppIconCache.getOrLoad(packageManager, item.packageName)
                 }
             }
         }
     }
 
-    val filteredApps by remember(installedApps, searchQuery, config.appRules) {
+    val ruleKeys by remember(config.appRules) {
+        derivedStateOf { config.appRules.keys }
+    }
+
+    val filteredApps by remember(installedApps, searchQuery, ruleKeys) {
         derivedStateOf {
             val q = searchQuery.trim().lowercase()
             val list = if (q.isEmpty()) {
                 installedApps
             } else {
-                installedApps.filter { it.nameLower.contains(q) || it.pkgLower.contains(q) }
+                installedApps.filter {
+                    it.appName.lowercase().contains(q) || it.packageName.lowercase().contains(q)
+                }
             }
-            // installedApps is already sorted by name, so a stable partition gives
-            // "apps with rules first, then alphabetical" without re-sorting.
-            val rules = config.appRules
-            val (withRule, withoutRule) = list.partition { rules.containsKey(it.packageName) }
-            withRule + withoutRule
+            list.sortedWith(
+                compareByDescending<InstalledAppItem> { ruleKeys.contains(it.packageName) }
+                    .thenBy { it.appName.lowercase() }
+            )
+        }
+    }
+
+    val onUpdateRuleStable = remember(rulesRepository, scope) {
+        { updated: AppRule ->
+            scope.launch {
+                rulesRepository.setAppRule(updated)
+            }
+            Unit
         }
     }
 
@@ -247,16 +252,11 @@ fun AppListScreen(
                     AppRuleRowCard(
                         app = app,
                         rule = rule,
-                        packageManager = packageManager,
                         expanded = expandedPkg == app.packageName,
                         onExpandToggle = {
                             expandedPkg = if (expandedPkg == app.packageName) null else app.packageName
                         },
-                        onUpdateRule = { updated ->
-                            scope.launch {
-                                rulesRepository.setAppRule(updated)
-                            }
-                        }
+                        onUpdateRule = onUpdateRuleStable
                     )
                 }
 
@@ -328,23 +328,18 @@ private fun AppSearchBar(
 private fun AppRuleRowCard(
     app: InstalledAppItem,
     rule: AppRule,
-    packageManager: PackageManager,
     expanded: Boolean,
     onExpandToggle: () -> Unit,
     onUpdateRule: (AppRule) -> Unit
 ) {
+    val context = LocalContext.current
     val cachedIcon = remember(app.packageName) { AppIconCache.get(app.packageName) }
     val iconBitmap by produceState<ImageBitmap?>(initialValue = cachedIcon, app.packageName) {
         if (value == null) {
-            value = withContext(Dispatchers.IO) { loadAppIcon(packageManager, app.packageName) }
+            value = withContext(Dispatchers.IO) {
+                AppIconCache.getOrLoad(context.packageManager, app.packageName)
+            }
         }
-    }
-
-    var draftDl by remember(rule.packageName, rule.downloadLimitKbps) {
-        mutableIntStateOf(rule.downloadLimitKbps)
-    }
-    var draftUl by remember(rule.packageName, rule.uploadLimitKbps) {
-        mutableIntStateOf(rule.uploadLimitKbps)
     }
 
     val statusText = remember(rule) {
@@ -369,10 +364,8 @@ private fun AppRuleRowCard(
         else -> null
     }
 
-    SmokedGlassCard(
-        cornerRadius = 22.dp,
+    FastGlassListRowCard(
         accentGlow = glowColor,
-        shimmerTrigger = false,
         contentPadding = 14.dp,
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -380,7 +373,11 @@ private fun AppRuleRowCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .glassPressScale(onExpandToggle),
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onExpandToggle
+                    ),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Box(
@@ -442,7 +439,7 @@ private fun AppRuleRowCard(
                 Spacer(modifier = Modifier.width(8.dp))
 
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    GlassToggleSwitch(
+                    FastGlassToggleSwitch(
                         checked = rule.isBlocked,
                         onCheckedChange = { blocked ->
                             onUpdateRule(rule.copy(isBlocked = blocked))
@@ -471,100 +468,114 @@ private fun AppRuleRowCard(
                 }
             }
 
-            AnimatedVisibility(
-                visible = expanded && !rule.isBlocked,
-                enter = expandVertically() + fadeIn(),
-                exit = shrinkVertically() + fadeOut()
+            if (expanded && !rule.isBlocked) {
+                ExpandedAppRuleControls(
+                    rule = rule,
+                    onUpdateRule = onUpdateRule
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExpandedAppRuleControls(
+    rule: AppRule,
+    onUpdateRule: (AppRule) -> Unit
+) {
+    var draftDl by remember(rule.packageName, rule.downloadLimitKbps) {
+        mutableIntStateOf(rule.downloadLimitKbps)
+    }
+    var draftUl by remember(rule.packageName, rule.uploadLimitKbps) {
+        mutableIntStateOf(rule.uploadLimitKbps)
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 14.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            NetworkAccessChip(
+                label = if (rule.blockWifi) "Wi-Fi Blocked" else "Wi-Fi Allowed",
+                icon = Icons.Rounded.Wifi,
+                allowed = !rule.blockWifi,
+                activeColor = FlowGuardColors.TealAccent,
+                onClick = { onUpdateRule(rule.copy(blockWifi = !rule.blockWifi)) },
+                modifier = Modifier.weight(1f)
+            )
+            NetworkAccessChip(
+                label = if (rule.blockMobile) "Mobile Blocked" else "Mobile Allowed",
+                icon = Icons.Rounded.CellTower,
+                allowed = !rule.blockMobile,
+                activeColor = FlowGuardColors.AmberAccent,
+                onClick = { onUpdateRule(rule.copy(blockMobile = !rule.blockMobile)) },
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+
+        GlassTickSlider(
+            kbps = draftDl,
+            onKbpsPreview = { draftDl = it },
+            onKbpsCommit = { dl ->
+                onUpdateRule(rule.copy(downloadLimitKbps = dl, uploadLimitKbps = draftUl))
+            },
+            accentColor = FlowGuardColors.TealAccent,
+            label = "App Download Override",
+            maxKbps = MAX_SLIDER_KBPS,
+            showManualInput = true
+        )
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        GlassTickSlider(
+            kbps = draftUl,
+            onKbpsPreview = { draftUl = it },
+            onKbpsCommit = { ul ->
+                onUpdateRule(rule.copy(downloadLimitKbps = draftDl, uploadLimitKbps = ul))
+            },
+            accentColor = FlowGuardColors.AmberAccent,
+            label = "App Upload Override",
+            maxKbps = MAX_SLIDER_KBPS,
+            showManualInput = true
+        )
+
+        if (draftDl > 0 || draftUl > 0 || rule.blockWifi || rule.blockMobile) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
             ) {
-                Column(
+                Text(
+                    text = "Reset to Global",
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 14.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        NetworkAccessChip(
-                            label = if (rule.blockWifi) "Wi-Fi Blocked" else "Wi-Fi Allowed",
-                            icon = Icons.Rounded.Wifi,
-                            allowed = !rule.blockWifi,
-                            activeColor = FlowGuardColors.TealAccent,
-                            onClick = { onUpdateRule(rule.copy(blockWifi = !rule.blockWifi)) },
-                            modifier = Modifier.weight(1f)
-                        )
-                        NetworkAccessChip(
-                            label = if (rule.blockMobile) "Mobile Blocked" else "Mobile Allowed",
-                            icon = Icons.Rounded.CellTower,
-                            allowed = !rule.blockMobile,
-                            activeColor = FlowGuardColors.AmberAccent,
-                            onClick = { onUpdateRule(rule.copy(blockMobile = !rule.blockMobile)) },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    GlassTickSlider(
-                        kbps = draftDl,
-                        onKbpsPreview = { draftDl = it },
-                        onKbpsCommit = { dl ->
-                            onUpdateRule(rule.copy(downloadLimitKbps = dl, uploadLimitKbps = draftUl))
-                        },
-                        accentColor = FlowGuardColors.TealAccent,
-                        label = "App Download Override",
-                        maxKbps = MAX_SLIDER_KBPS,
-                        showManualInput = true
-                    )
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    GlassTickSlider(
-                        kbps = draftUl,
-                        onKbpsPreview = { draftUl = it },
-                        onKbpsCommit = { ul ->
-                            onUpdateRule(rule.copy(downloadLimitKbps = draftDl, uploadLimitKbps = ul))
-                        },
-                        accentColor = FlowGuardColors.AmberAccent,
-                        label = "App Upload Override",
-                        maxKbps = MAX_SLIDER_KBPS,
-                        showManualInput = true
-                    )
-
-                    if (draftDl > 0 || draftUl > 0 || rule.blockWifi || rule.blockMobile) {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End
-                        ) {
-                            Text(
-                                text = "Reset to Global",
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(Color(0x551C2230))
-                                    .border(1.dp, FlowGuardColors.GlassBorderDim, RoundedCornerShape(10.dp))
-                                    .glassPressScale {
-                                        draftDl = 0
-                                        draftUl = 0
-                                        onUpdateRule(
-                                            rule.copy(
-                                                blockWifi = false,
-                                                blockMobile = false,
-                                                downloadLimitKbps = 0,
-                                                uploadLimitKbps = 0
-                                            )
-                                        )
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                                style = TextStyle(
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = FlowGuardColors.TextSecondary
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0x551C2230))
+                        .border(1.dp, FlowGuardColors.GlassBorderDim, RoundedCornerShape(10.dp))
+                        .glassPressScale {
+                            draftDl = 0
+                            draftUl = 0
+                            onUpdateRule(
+                                rule.copy(
+                                    blockWifi = false,
+                                    blockMobile = false,
+                                    downloadLimitKbps = 0,
+                                    uploadLimitKbps = 0
                                 )
                             )
                         }
-                    }
-                }
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    style = TextStyle(
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = FlowGuardColors.TextSecondary
+                    )
+                )
             }
         }
     }
@@ -632,5 +643,5 @@ private fun loadUserApps(
         }
         result.add(InstalledAppItem(packageName = info.packageName, appName = label))
     }
-    return result.sortedBy { it.nameLower }
+    return result.sortedBy { it.appName.lowercase() }
 }

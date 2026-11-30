@@ -25,7 +25,8 @@ data class EncryptionStatus(
     val state: EncryptionState = EncryptionState.OFF,
     val mode: EncryptionMode = EncryptionMode.WARP_AUTO,
     val endpointLabel: String = "",
-    val detailMessage: String = ""
+    val detailMessage: String = "",
+    val handshakeAgeSec: Long = -1L
 )
 
 data class SpeedStats(

@@ -607,6 +607,157 @@ private fun LiquidSegmentLabelItem(
     }
 }
 
+private val SharedListCardGlassFill = Brush.verticalGradient(
+    colors = listOf(
+        FlowGuardColors.SmokedGlassTop,
+        FlowGuardColors.SmokedGlassMid,
+        FlowGuardColors.SmokedGlassBottom
+    )
+)
+
+private val SharedListCardDefaultBorder = Brush.linearGradient(
+    colors = listOf(
+        FlowGuardColors.GlassBorderBright,
+        FlowGuardColors.GlassBorderDim,
+        FlowGuardColors.GlassBorderMid
+    )
+)
+
+private val SharedListCardShape = RoundedCornerShape(22.dp)
+
+/**
+ * Ultra-lightweight Vivid Glass Card built specifically for high-velocity LazyColumn scrolling.
+ * Zero per-row Animatable / LaunchedEffect / animateColorAsState allocations during fling,
+ * preventing frame drops and flickering items at 60/120Hz.
+ */
+@Composable
+fun FastGlassListRowCard(
+    modifier: Modifier = Modifier,
+    accentGlow: Color? = null,
+    contentPadding: Dp = 14.dp,
+    content: @Composable BoxScope.() -> Unit
+) {
+    val borderBrush = remember(accentGlow) {
+        if (accentGlow == null) {
+            SharedListCardDefaultBorder
+        } else {
+            Brush.linearGradient(
+                colors = listOf(
+                    accentGlow.copy(alpha = 0.62f),
+                    FlowGuardColors.GlassBorderDim,
+                    FlowGuardColors.GlassBorderMid
+                )
+            )
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .clip(SharedListCardShape)
+            .background(SharedListCardGlassFill)
+            .border(width = 1.dp, brush = borderBrush, shape = SharedListCardShape)
+            .padding(contentPadding),
+        content = content
+    )
+}
+
+/**
+ * Zero-jank Liquid Glass Toggle Switch optimized for LazyColumn rows.
+ * Eliminates Modifier.composed & Crossfade overhead during fast scrolling while preserving
+ * the fluid sliding glass droplet + crisp On/Off icons when tapped.
+ */
+@Composable
+fun FastGlassToggleSwitch(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    activeColor: Color = FlowGuardColors.DangerRed,
+    checkedIcon: ImageVector = Icons.Rounded.Check,
+    uncheckedIcon: ImageVector = Icons.Rounded.Close
+) {
+    val progress by animateFloatAsState(
+        targetValue = if (checked) 1f else 0f,
+        animationSpec = spring(
+            dampingRatio = 0.78f,
+            stiffness = 480f
+        ),
+        label = "fastToggleProgress"
+    )
+    val clamped = progress.coerceIn(0f, 1f)
+    val stretch = sin(clamped * PI.toFloat()).coerceIn(0f, 1f)
+
+    val trackWidthDp = 58.dp
+    val trackHeightDp = 32.dp
+    val baseThumbDp = 24.dp
+    val thumbWidthDp = baseThumbDp + (stretch * 6f).dp
+    val thumbOffsetX = 4.dp + ((trackWidthDp - thumbWidthDp - 8.dp) * clamped)
+    val thumbFill = lerp(Color(0xFF2C3445), activeColor, clamped)
+    val trackBorderColor = lerp(FlowGuardColors.GlassBorderBright, activeColor.copy(alpha = 0.78f), clamped)
+    val trackBgColor = lerp(Color(0xFF121722), activeColor.copy(alpha = 0.24f), clamped)
+
+    Box(
+        modifier = modifier
+            .width(trackWidthDp)
+            .height(trackHeightDp)
+            .clip(CircleShape)
+            .background(trackBgColor)
+            .border(1.dp, trackBorderColor, CircleShape)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = { onCheckedChange(!checked) }
+            ),
+        contentAlignment = Alignment.CenterStart
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 9.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(2.dp)
+                    .height(8.dp)
+                    .clip(CircleShape)
+                    .background(activeColor.copy(alpha = 0.90f * clamped))
+            )
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .border(
+                        width = 1.3.dp,
+                        color = FlowGuardColors.TextMuted.copy(alpha = 0.72f * (1f - clamped)),
+                        shape = CircleShape
+                    )
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .offset(x = thumbOffsetX)
+                .width(thumbWidthDp)
+                .height(baseThumbDp)
+                .clip(CircleShape)
+                .background(thumbFill)
+                .border(
+                    width = 0.9.dp,
+                    color = Color.White.copy(alpha = if (checked) 0.48f else 0.20f),
+                    shape = CircleShape
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = if (checked) checkedIcon else uncheckedIcon,
+                contentDescription = if (checked) "On" else "Off",
+                tint = if (checked) Color.White else FlowGuardColors.TextSecondary,
+                modifier = Modifier.size(13.dp)
+            )
+        }
+    }
+}
+
 @Composable
 fun DeveloperFooterBadge(modifier: Modifier = Modifier) {
     Column(
@@ -669,7 +820,7 @@ fun DeveloperFooterBadge(modifier: Modifier = Modifier) {
         }
         Spacer(modifier = Modifier.height(4.dp))
         Text(
-            text = "FlowGuard • NetPulse v1.5",
+            text = "FlowGuard • NetPulse v1.6",
             style = TextStyle(fontSize = 10.sp, color = FlowGuardColors.TextMuted)
         )
     }
@@ -1036,12 +1187,12 @@ fun LiveSpeedGaugeAndSparkline(
 
     val dlRatio by animateFloatAsState(
         targetValue = if (isActive) (dlBytesPerSec / peakReference).coerceIn(0f, 1f) else 0f,
-        animationSpec = spring(stiffness = Spring.StiffnessLow),
+        animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
         label = "dlGaugeRatio"
     )
     val ulRatio by animateFloatAsState(
         targetValue = if (isActive) (ulBytesPerSec / peakReference).coerceIn(0f, 1f) else 0f,
-        animationSpec = spring(stiffness = Spring.StiffnessLow),
+        animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
         label = "ulGaugeRatio"
     )
 
