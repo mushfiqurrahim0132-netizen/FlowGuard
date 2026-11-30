@@ -24,16 +24,29 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.CellTower
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -51,19 +64,29 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.flowguard.app.data.CustomWireGuardConfig
 import com.flowguard.app.data.DailyUsageStats
+import com.flowguard.app.data.EncryptionMode
 import com.flowguard.app.data.FlowGuardConfig
 import com.flowguard.app.data.GlobalLimits
 import com.flowguard.app.data.NetworkType
 import com.flowguard.app.data.RulesRepository
+import com.flowguard.app.network.EncryptionState
+import com.flowguard.app.network.EncryptionStatus
 import com.flowguard.app.network.NetworkMonitor
 import com.flowguard.app.network.SpeedStats
+import com.flowguard.app.ui.components.DeveloperFooterBadge
+import com.flowguard.app.ui.components.GlassRevealItem
 import com.flowguard.app.ui.components.GlassTickSlider
 import com.flowguard.app.ui.components.GlassToggleSwitch
 import com.flowguard.app.ui.components.LiveSpeedGaugeAndSparkline
@@ -81,7 +104,9 @@ import java.util.Locale
 fun DashboardScreen(
     rulesRepository: RulesRepository,
     networkMonitor: NetworkMonitor,
-    onToggleVpn: (Boolean) -> Unit,
+    onToggleShaper: (Boolean) -> Unit,
+    onToggleEncryption: (Boolean) -> Unit,
+    onReconnectEncryption: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val config by rulesRepository.configFlow.collectAsStateWithLifecycle(initialValue = FlowGuardConfig())
@@ -89,6 +114,7 @@ fun DashboardScreen(
     val monthlyHistory by rulesRepository.monthlyUsageHistoryFlow.collectAsStateWithLifecycle(initialValue = emptyList())
     val networkType by networkMonitor.networkType.collectAsStateWithLifecycle()
     val speedStats by networkMonitor.speedStats.collectAsStateWithLifecycle()
+    val encryptionStatus by networkMonitor.encryptionStatus.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
 
     val dlHistory = remember { mutableStateListOf<Long>().apply { repeat(28) { add(0L) } } }
@@ -96,9 +122,9 @@ fun DashboardScreen(
 
     LaunchedEffect(speedStats) {
         dlHistory.removeAt(0)
-        dlHistory.add(if (speedStats.isVpnRunning) speedStats.downloadBytesPerSec else 0L)
+        dlHistory.add(if (speedStats.isServiceRunning) speedStats.downloadBytesPerSec else 0L)
         ulHistory.removeAt(0)
-        ulHistory.add(if (speedStats.isVpnRunning) speedStats.uploadBytesPerSec else 0L)
+        ulHistory.add(if (speedStats.isServiceRunning) speedStats.uploadBytesPerSec else 0L)
     }
 
     var selectedProfile by remember { mutableStateOf(NetworkType.WIFI) }
@@ -112,73 +138,158 @@ fun DashboardScreen(
         derivedStateOf { config.appRules.size }
     }
 
+    var showCustomWgDialog by remember { mutableStateOf(false) }
+
+    val isShaperOn = speedStats.isShaperActive
+    val isEncryptionOn = config.encryptionEnabled ||
+        encryptionStatus.state == EncryptionState.CONNECTED ||
+        encryptionStatus.state == EncryptionState.HANDSHAKING ||
+        encryptionStatus.state == EncryptionState.REGISTERING
+
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 14.dp, bottom = 108.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        item {
-            DashboardHeader(
-                networkType = networkType,
-                isVpnRunning = speedStats.isVpnRunning
-            )
-        }
-
-        item {
-            MasterVpnCard(
-                isRunning = speedStats.isVpnRunning,
-                networkType = networkType,
-                droppedIpv6Packets = speedStats.droppedIpv6Packets,
-                activeAppRulesCount = activeRuleCount,
-                onToggle = onToggleVpn
-            )
-        }
-
-        item {
-            SmokedGlassCard(
-                accentGlow = if (speedStats.isVpnRunning) FlowGuardColors.TealAccent else null
-            ) {
-                LiveSpeedGaugeAndSparkline(
-                    dlBytesPerSec = speedStats.downloadBytesPerSec,
-                    ulBytesPerSec = speedStats.uploadBytesPerSec,
-                    dlHistory = dlHistory,
-                    ulHistory = ulHistory,
-                    isActive = speedStats.isVpnRunning
+        item(key = "header") {
+            GlassRevealItem(index = 0) {
+                DashboardHeader(
+                    networkType = networkType,
+                    isAnyActive = speedStats.isServiceRunning
                 )
             }
         }
 
-        item {
-            GlobalLimitsControlCard(
-                limits = config.globalLimits,
-                selectedProfile = selectedProfile,
-                activeNetwork = networkType,
-                onSelectProfile = { selectedProfile = it },
-                onCommitLimits = { updated ->
-                    scope.launch {
-                        rulesRepository.updateGlobalLimits(updated)
-                    }
-                }
-            )
+        // Switch 1: Independent Traffic Shaper (Bandwidth + Per-App Rules, NO VPN Encryption required)
+        item(key = "shaper_card") {
+            GlassRevealItem(index = 1) {
+                MasterShaperCard(
+                    isRunning = isShaperOn,
+                    isEncryptionAlsoOn = encryptionStatus.state == EncryptionState.CONNECTED,
+                    networkType = networkType,
+                    droppedIpv6Packets = speedStats.droppedIpv6Packets,
+                    activeAppRulesCount = activeRuleCount,
+                    onToggle = onToggleShaper
+                )
+            }
         }
 
-        item {
-            DailyUsageSummaryCard(
-                usage = usage,
-                monthlyHistory = monthlyHistory,
-                speedStats = speedStats,
-                onResetUsage = {
-                    scope.launch { rulesRepository.resetDailyUsage() }
-                }
-            )
+        // Switch 2: Independent 1.1.1.1 WARP / Custom WireGuard VPN Encryption Switch
+        item(key = "encryption_card") {
+            GlassRevealItem(index = 2) {
+                IndependentEncryptionCard(
+                    isEnabled = isEncryptionOn,
+                    encryptionStatus = encryptionStatus,
+                    selectedMode = config.encryptionMode,
+                    customConfig = config.customWireGuard,
+                    hasWarpKeys = config.warpCredentials.isValid,
+                    onToggle = { wantOn ->
+                        if (wantOn && config.encryptionMode == EncryptionMode.CUSTOM_WIREGUARD && !config.customWireGuard.isValid) {
+                            showCustomWgDialog = true
+                        } else {
+                            onToggleEncryption(wantOn)
+                        }
+                    },
+                    onSelectMode = { mode ->
+                        scope.launch {
+                            rulesRepository.setEncryptionMode(mode)
+                            if (isEncryptionOn) {
+                                if (mode == EncryptionMode.CUSTOM_WIREGUARD && !config.customWireGuard.isValid) {
+                                    showCustomWgDialog = true
+                                } else {
+                                    onReconnectEncryption()
+                                }
+                            }
+                        }
+                    },
+                    onOpenCustomConfig = { showCustomWgDialog = true },
+                    onRegenerateWarpKeys = {
+                        scope.launch {
+                            rulesRepository.clearWarpCredentials()
+                            if (isEncryptionOn && config.encryptionMode == EncryptionMode.WARP_AUTO) {
+                                onReconnectEncryption()
+                            }
+                        }
+                    }
+                )
+            }
         }
+
+        item(key = "live_gauge") {
+            GlassRevealItem(index = 3) {
+                SmokedGlassCard(
+                    accentGlow = if (speedStats.isServiceRunning) FlowGuardColors.TealAccent else null,
+                    shimmerTrigger = speedStats.isServiceRunning
+                ) {
+                    LiveSpeedGaugeAndSparkline(
+                        dlBytesPerSec = speedStats.downloadBytesPerSec,
+                        ulBytesPerSec = speedStats.uploadBytesPerSec,
+                        dlHistory = dlHistory,
+                        ulHistory = ulHistory,
+                        isActive = speedStats.isServiceRunning
+                    )
+                }
+            }
+        }
+
+        item(key = "global_limits") {
+            GlassRevealItem(index = 4) {
+                GlobalLimitsControlCard(
+                    limits = config.globalLimits,
+                    selectedProfile = selectedProfile,
+                    activeNetwork = networkType,
+                    onSelectProfile = { selectedProfile = it },
+                    onCommitLimits = { updated ->
+                        scope.launch {
+                            rulesRepository.updateGlobalLimits(updated)
+                        }
+                    }
+                )
+            }
+        }
+
+        item(key = "usage_summary") {
+            GlassRevealItem(index = 5) {
+                DailyUsageSummaryCard(
+                    usage = usage,
+                    monthlyHistory = monthlyHistory,
+                    speedStats = speedStats,
+                    onResetUsage = {
+                        scope.launch { rulesRepository.resetDailyUsage() }
+                    }
+                )
+            }
+        }
+
+        item(key = "dev_footer") {
+            GlassRevealItem(index = 6) {
+                DeveloperFooterBadge()
+            }
+        }
+    }
+
+    if (showCustomWgDialog) {
+        CustomWireGuardConfigDialog(
+            initial = config.customWireGuard,
+            onDismiss = { showCustomWgDialog = false },
+            onSave = { updatedCfg ->
+                showCustomWgDialog = false
+                scope.launch {
+                    rulesRepository.saveCustomWireGuardConfig(updatedCfg)
+                    rulesRepository.setEncryptionMode(EncryptionMode.CUSTOM_WIREGUARD)
+                    if (isEncryptionOn) {
+                        onReconnectEncryption()
+                    }
+                }
+            }
+        )
     }
 }
 
 @Composable
 private fun DashboardHeader(
     networkType: NetworkType,
-    isVpnRunning: Boolean
+    isAnyActive: Boolean
 ) {
     Row(
         modifier = Modifier
@@ -218,10 +329,10 @@ private fun DashboardHeader(
         Row(
             modifier = Modifier
                 .clip(CircleShape)
-                .background(Color(0xB3161920))
+                .background(Color(0xB3161B26))
                 .border(
                     width = 1.dp,
-                    color = if (isVpnRunning) netTint.copy(alpha = 0.45f) else FlowGuardColors.GlassBorderDim,
+                    color = if (isAnyActive) netTint.copy(alpha = 0.55f) else FlowGuardColors.GlassBorderMid,
                     shape = CircleShape
                 )
                 .padding(horizontal = 12.dp, vertical = 7.dp),
@@ -247,24 +358,26 @@ private fun DashboardHeader(
 }
 
 @Composable
-private fun MasterVpnCard(
+private fun MasterShaperCard(
     isRunning: Boolean,
+    isEncryptionAlsoOn: Boolean,
     networkType: NetworkType,
     droppedIpv6Packets: Long,
     activeAppRulesCount: Int,
     onToggle: (Boolean) -> Unit
 ) {
     val badgeBg by animateColorAsState(
-        targetValue = if (isRunning) FlowGuardColors.AmberGlow else Color(0xFF1D212B),
-        label = "vpnBadgeBg"
+        targetValue = if (isRunning) FlowGuardColors.AmberGlow else Color(0xFF1A202D),
+        label = "shaperBadgeBg"
     )
     val iconTint by animateColorAsState(
         targetValue = if (isRunning) FlowGuardColors.AmberAccent else FlowGuardColors.TextSecondary,
-        label = "vpnIconTint"
+        label = "shaperIconTint"
     )
 
     SmokedGlassCard(
         accentGlow = if (isRunning) FlowGuardColors.AmberAccent else null,
+        shimmerTrigger = isRunning,
         modifier = Modifier.animateContentSize(animationSpec = spring())
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
@@ -273,7 +386,10 @@ private fun MasterVpnCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
                     Box(
                         modifier = Modifier
                             .size(44.dp)
@@ -281,23 +397,23 @@ private fun MasterVpnCard(
                             .background(badgeBg)
                             .border(
                                 1.dp,
-                                if (isRunning) FlowGuardColors.AmberAccent.copy(alpha = 0.45f) else FlowGuardColors.GlassBorderDim,
+                                if (isRunning) FlowGuardColors.AmberAccent.copy(alpha = 0.55f) else FlowGuardColors.GlassBorderMid,
                                 CircleShape
                             ),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Shield,
-                            contentDescription = "VPN Shield",
+                            contentDescription = "Traffic Shaper",
                             tint = iconTint,
                             modifier = Modifier.size(22.dp)
                         )
                     }
                     Spacer(modifier = Modifier.width(14.dp))
                     Column {
-                        AnimatedContent(targetState = isRunning, label = "vpnTitleAnim") { active ->
+                        AnimatedContent(targetState = isRunning, label = "shaperTitleAnim") { active ->
                             Text(
-                                text = if (active) "Tunnel Guard Active" else "Tunnel Guard Paused",
+                                text = if (active) "Speed Control Active" else "Speed Control Off",
                                 style = TextStyle(
                                     fontSize = 17.sp,
                                     fontWeight = FontWeight.SemiBold,
@@ -309,10 +425,13 @@ private fun MasterVpnCard(
                         Text(
                             text = if (isRunning) {
                                 val netName = if (networkType == NetworkType.MOBILE) "Mobile" else "Wi-Fi"
-                                "$netName profile • IPv6 leak shield on"
+                                val exitPath = if (isEncryptionAlsoOn) "Encrypted" else "Direct ISP"
+                                "$netName • $exitPath • Per-app override on"
                             } else {
-                                "Tap to enforce zero-bypass rate limits"
+                                "Bandwidth caps & app rules (no VPN required)"
                             },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             style = TextStyle(
                                 fontSize = 12.sp,
                                 color = FlowGuardColors.TextSecondary
@@ -321,10 +440,14 @@ private fun MasterVpnCard(
                     }
                 }
 
+                Spacer(modifier = Modifier.width(8.dp))
+
                 GlassToggleSwitch(
                     checked = isRunning,
                     onCheckedChange = onToggle,
-                    activeColor = FlowGuardColors.AmberAccent
+                    activeColor = FlowGuardColors.AmberAccent,
+                    checkedIcon = Icons.Rounded.Bolt,
+                    uncheckedIcon = Icons.Rounded.PowerSettingsNew
                 )
             }
 
@@ -340,12 +463,502 @@ private fun MasterVpnCard(
                         modifier = Modifier.weight(1f)
                     )
                     MiniInfoPill(
-                        label = "IPv6 Blocked",
+                        label = "IPv6 Shield",
                         value = "$droppedIpv6Packets pkts",
                         modifier = Modifier.weight(1f)
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun IndependentEncryptionCard(
+    isEnabled: Boolean,
+    encryptionStatus: EncryptionStatus,
+    selectedMode: EncryptionMode,
+    customConfig: CustomWireGuardConfig,
+    hasWarpKeys: Boolean,
+    onToggle: (Boolean) -> Unit,
+    onSelectMode: (EncryptionMode) -> Unit,
+    onOpenCustomConfig: () -> Unit,
+    onRegenerateWarpKeys: () -> Unit
+) {
+    val isConnected = encryptionStatus.state == EncryptionState.CONNECTED
+    val isBusy = encryptionStatus.state == EncryptionState.REGISTERING ||
+        encryptionStatus.state == EncryptionState.HANDSHAKING
+    val isError = encryptionStatus.state == EncryptionState.ERROR
+
+    val accent = when {
+        isError -> FlowGuardColors.DangerRed
+        isConnected -> FlowGuardColors.TealAccent
+        isBusy -> FlowGuardColors.WarpCyan
+        else -> FlowGuardColors.TealAccent
+    }
+
+    val badgeBg by animateColorAsState(
+        targetValue = when {
+            isError -> FlowGuardColors.DangerRed.copy(alpha = 0.22f)
+            isEnabled -> accent.copy(alpha = 0.24f)
+            else -> Color(0xFF1A202D)
+        },
+        label = "encBadgeBg"
+    )
+
+    SmokedGlassCard(
+        accentGlow = if (isEnabled || isError) accent else null,
+        shimmerTrigger = isConnected,
+        modifier = Modifier.animateContentSize(animationSpec = spring())
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(badgeBg)
+                            .border(
+                                1.dp,
+                                if (isEnabled || isError) accent.copy(alpha = 0.55f) else FlowGuardColors.GlassBorderMid,
+                                CircleShape
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (isBusy) {
+                            CircularProgressIndicator(
+                                color = accent,
+                                strokeWidth = 2.2.dp,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = if (isConnected) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
+                                contentDescription = "VPN Encryption",
+                                tint = if (isEnabled || isError) accent else FlowGuardColors.TextSecondary,
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.width(14.dp))
+
+                    Column {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "1.1.1.1 WARP / VPN",
+                                style = TextStyle(
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = FlowGuardColors.TextPrimary
+                                )
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(
+                                        when {
+                                            isConnected -> FlowGuardColors.TealAccent.copy(alpha = 0.22f)
+                                            isBusy -> FlowGuardColors.WarpCyan.copy(alpha = 0.22f)
+                                            isError -> FlowGuardColors.DangerRed.copy(alpha = 0.22f)
+                                            else -> Color(0x55222938)
+                                        }
+                                    )
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = when (encryptionStatus.state) {
+                                        EncryptionState.CONNECTED -> "ENCRYPTED"
+                                        EncryptionState.REGISTERING -> "SETUP"
+                                        EncryptionState.HANDSHAKING -> "CONNECTING"
+                                        EncryptionState.ERROR -> "ERROR"
+                                        EncryptionState.OFF -> "SEPARATE"
+                                    },
+                                    style = TextStyle(
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 0.7.sp,
+                                        color = when {
+                                            isConnected -> FlowGuardColors.TealSoft
+                                            isBusy -> FlowGuardColors.WarpCyan
+                                            isError -> FlowGuardColors.DangerRed
+                                            else -> FlowGuardColors.TextMuted
+                                        }
+                                    )
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(2.dp))
+
+                        Text(
+                            text = when (encryptionStatus.state) {
+                                EncryptionState.CONNECTED -> {
+                                    val ep = encryptionStatus.endpointLabel.ifBlank { "WireGuard Tunnel" }
+                                    "ISP encrypted • $ep"
+                                }
+                                EncryptionState.REGISTERING, EncryptionState.HANDSHAKING -> {
+                                    encryptionStatus.detailMessage.ifBlank { "Establishing WireGuard handshake..." }
+                                }
+                                EncryptionState.ERROR -> {
+                                    encryptionStatus.detailMessage.ifBlank { "Connection failed — tap switch to retry" }
+                                }
+                                EncryptionState.OFF -> {
+                                    "Independent ISP encryption • OFF by default"
+                                }
+                            },
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            style = TextStyle(
+                                fontSize = 12.sp,
+                                color = if (isError) FlowGuardColors.DangerRed else FlowGuardColors.TextSecondary
+                            )
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                GlassToggleSwitch(
+                    checked = isEnabled,
+                    onCheckedChange = onToggle,
+                    activeColor = FlowGuardColors.TealAccent,
+                    checkedIcon = Icons.Rounded.Lock,
+                    uncheckedIcon = Icons.Rounded.LockOpen
+                )
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Mode selector: 1.1.1.1 WARP Auto vs Custom WireGuard
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(FlowGuardColors.TrackDark)
+                    .border(1.dp, FlowGuardColors.GlassBorderDim, RoundedCornerShape(14.dp))
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                ProfileSegmentChip(
+                    label = "1.1.1.1 WARP",
+                    icon = Icons.Rounded.AutoFixHigh,
+                    selected = selectedMode == EncryptionMode.WARP_AUTO,
+                    isLiveNetwork = isConnected && selectedMode == EncryptionMode.WARP_AUTO,
+                    activeColor = FlowGuardColors.TealAccent,
+                    onClick = { onSelectMode(EncryptionMode.WARP_AUTO) },
+                    modifier = Modifier.weight(1f)
+                )
+                ProfileSegmentChip(
+                    label = "WireGuard",
+                    icon = Icons.Rounded.VpnKey,
+                    selected = selectedMode == EncryptionMode.CUSTOM_WIREGUARD,
+                    isLiveNetwork = isConnected && selectedMode == EncryptionMode.CUSTOM_WIREGUARD,
+                    activeColor = FlowGuardColors.WarpCyan,
+                    onClick = { onSelectMode(EncryptionMode.CUSTOM_WIREGUARD) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            if (selectedMode == EncryptionMode.WARP_AUTO) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0x551B2230))
+                        .border(1.dp, FlowGuardColors.GlassBorderDim, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (hasWarpKeys) {
+                            "Auto-registered WARP key ready (ChaCha20)"
+                        } else {
+                            "One-tap auto registration on connect"
+                        },
+                        style = TextStyle(fontSize = 11.sp, color = FlowGuardColors.TextSecondary),
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (hasWarpKeys) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(0x66222B3C))
+                                .glassPressScale(onRegenerateWarpKeys)
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Refresh WARP keys",
+                                tint = FlowGuardColors.TealSoft,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "New Key",
+                                style = TextStyle(
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = FlowGuardColors.TealSoft
+                                )
+                            )
+                        }
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0x551B2230))
+                        .border(1.dp, FlowGuardColors.GlassBorderDim, RoundedCornerShape(12.dp))
+                        .glassPressScale(onOpenCustomConfig)
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (customConfig.isValid) {
+                                "Endpoint: ${customConfig.endpoint}"
+                            } else {
+                                "No custom WireGuard profile set"
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = TextStyle(
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = FlowGuardColors.TextPrimary
+                            )
+                        )
+                        Text(
+                            text = "Tap to paste .conf or enter PrivateKey & Peer",
+                            style = TextStyle(fontSize = 10.sp, color = FlowGuardColors.TextMuted)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Icon(
+                        imageVector = Icons.Rounded.Settings,
+                        contentDescription = "Configure WireGuard",
+                        tint = FlowGuardColors.WarpCyan,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CustomWireGuardConfigDialog(
+    initial: CustomWireGuardConfig,
+    onDismiss: () -> Unit,
+    onSave: (CustomWireGuardConfig) -> Unit
+) {
+    val clipboard = LocalClipboardManager.current
+    var privateKey by remember { mutableStateOf(initial.privateKeyBase64) }
+    var peerPublicKey by remember { mutableStateOf(initial.peerPublicKeyBase64) }
+    var presharedKey by remember { mutableStateOf(initial.presharedKeyBase64) }
+    var endpoint by remember { mutableStateOf(initial.endpoint) }
+    var localIp by remember { mutableStateOf(initial.localIpv4.ifBlank { "10.0.0.2" }) }
+    var mtuText by remember { mutableStateOf(initial.mtu.toString()) }
+    var pasteFeedback by remember { mutableStateOf("") }
+
+    Dialog(onDismissRequest = onDismiss) {
+        SmokedGlassCard(
+            cornerRadius = 24.dp,
+            accentGlow = FlowGuardColors.WarpCyan,
+            contentPadding = 20.dp
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text(
+                            text = "Custom WireGuard",
+                            style = TextStyle(
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = FlowGuardColors.TextPrimary
+                            )
+                        )
+                        Text(
+                            text = "Paste .conf or enter keys manually",
+                            style = TextStyle(fontSize = 11.sp, color = FlowGuardColors.TextMuted)
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(FlowGuardColors.WarpGlow)
+                            .border(1.dp, FlowGuardColors.WarpCyan.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                            .glassPressScale {
+                                val clipText = clipboard.getText()?.text.orEmpty()
+                                if (clipText.contains("=")) {
+                                    val parsed = RulesRepository.parseWireGuardConfText(clipText)
+                                    if (parsed.privateKeyBase64.isNotBlank()) privateKey = parsed.privateKeyBase64
+                                    if (parsed.peerPublicKeyBase64.isNotBlank()) peerPublicKey = parsed.peerPublicKeyBase64
+                                    if (parsed.presharedKeyBase64.isNotBlank()) presharedKey = parsed.presharedKeyBase64
+                                    if (parsed.endpoint.isNotBlank()) endpoint = parsed.endpoint
+                                    if (parsed.localIpv4.isNotBlank()) localIp = parsed.localIpv4
+                                    mtuText = parsed.mtu.toString()
+                                    pasteFeedback = "Imported from clipboard!"
+                                } else {
+                                    pasteFeedback = "Copy a WireGuard .conf first"
+                                }
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentPaste,
+                            contentDescription = "Paste .conf",
+                            tint = FlowGuardColors.WarpCyan,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "Paste .conf",
+                            style = TextStyle(
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = FlowGuardColors.TextPrimary
+                            )
+                        )
+                    }
+                }
+
+                if (pasteFeedback.isNotEmpty()) {
+                    Text(
+                        text = pasteFeedback,
+                        style = TextStyle(fontSize = 11.sp, color = FlowGuardColors.TealSoft)
+                    )
+                }
+
+                GlassTextFieldRow("Private Key (Base64)", privateKey, { privateKey = it }, "e.g. yAnz5TF+...")
+                GlassTextFieldRow("Peer Public Key (Base64)", peerPublicKey, { peerPublicKey = it }, "e.g. bmXOC+F1...")
+                GlassTextFieldRow("Endpoint (host:port)", endpoint, { endpoint = it }, "e.g. 162.159.192.1:2408")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassTextFieldRow("Local IPv4", localIp, { localIp = it }, "172.16.0.2", Modifier.weight(1.4f))
+                    GlassTextFieldRow("MTU", mtuText, { mtuText = it.filter(Char::isDigit) }, "1280", Modifier.weight(0.8f))
+                }
+                GlassTextFieldRow("Preshared Key (Optional)", presharedKey, { presharedKey = it }, "Leave empty if none")
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0x551E222B))
+                            .glassPressScale(onDismiss)
+                            .padding(horizontal = 16.dp, vertical = 9.dp)
+                    ) {
+                        Text(
+                            text = "Cancel",
+                            style = TextStyle(fontSize = 13.sp, color = FlowGuardColors.TextSecondary)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(FlowGuardColors.TealAccent)
+                            .glassPressScale {
+                                onSave(
+                                    CustomWireGuardConfig(
+                                        privateKeyBase64 = privateKey.trim(),
+                                        peerPublicKeyBase64 = peerPublicKey.trim(),
+                                        presharedKeyBase64 = presharedKey.trim(),
+                                        endpoint = endpoint.trim(),
+                                        localIpv4 = localIp.trim().ifBlank { "10.0.0.2" },
+                                        dnsServer = "1.1.1.1",
+                                        mtu = mtuText.toIntOrNull()?.coerceIn(1200, 1420) ?: 1280
+                                    )
+                                )
+                            }
+                            .padding(horizontal = 18.dp, vertical = 9.dp)
+                    ) {
+                        Text(
+                            text = "Save Profile",
+                            style = TextStyle(
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF061513)
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GlassTextFieldRow(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    modifier: Modifier = Modifier
+) {
+    Column(modifier = modifier.fillMaxWidth()) {
+        Text(
+            text = label,
+            style = TextStyle(fontSize = 11.sp, color = FlowGuardColors.TextSecondary)
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color(0xFF121621))
+                .border(1.dp, FlowGuardColors.GlassBorderMid, RoundedCornerShape(12.dp))
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+        ) {
+            if (value.isEmpty()) {
+                Text(
+                    text = placeholder,
+                    style = TextStyle(fontSize = 13.sp, color = FlowGuardColors.TextMuted)
+                )
+            }
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                cursorBrush = SolidColor(FlowGuardColors.TealAccent),
+                textStyle = TextStyle(
+                    fontSize = 13.sp,
+                    color = FlowGuardColors.TextPrimary
+                ),
+                modifier = Modifier.fillMaxWidth()
+            )
         }
     }
 }
@@ -359,7 +972,7 @@ private fun MiniInfoPill(
     Row(
         modifier = modifier
             .clip(RoundedCornerShape(14.dp))
-            .background(Color(0x661E222B))
+            .background(Color(0x661C2230))
             .border(1.dp, FlowGuardColors.GlassBorderDim, RoundedCornerShape(14.dp))
             .padding(horizontal = 12.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -416,13 +1029,12 @@ private fun GlobalLimitsControlCard(
                 )
             )
             Text(
-                text = "Separate speed caps for Wi-Fi & Mobile Data",
-                style = TextStyle(fontSize = 12.sp, color = FlowGuardColors.TextMuted)
+                text = "Separate Wi-Fi & Mobile caps • Per-app limits override global",
+                style = TextStyle(fontSize = 11.sp, color = FlowGuardColors.TextMuted)
             )
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Clean full-width segmented switcher (fixes circular clipping glitch)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -478,7 +1090,6 @@ private fun GlobalLimitsControlCard(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // Quick presets in KB/s & MB/s: Max, 256 KB/s, 1 MB/s, 5 MB/s, 10 MB/s
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -499,11 +1110,11 @@ private fun GlobalLimitsControlCard(
                             .weight(1f)
                             .clip(RoundedCornerShape(12.dp))
                             .background(
-                                if (isSelected) FlowGuardColors.AmberGlow else Color(0x551E222B)
+                                if (isSelected) FlowGuardColors.AmberGlow else Color(0x551C2230)
                             )
                             .border(
                                 width = 1.dp,
-                                color = if (isSelected) FlowGuardColors.AmberAccent.copy(alpha = 0.6f)
+                                color = if (isSelected) FlowGuardColors.AmberAccent.copy(alpha = 0.65f)
                                 else FlowGuardColors.GlassBorderDim,
                                 shape = RoundedCornerShape(12.dp)
                             )
@@ -540,15 +1151,20 @@ private fun ProfileSegmentChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val bgColor by animateColorAsState(
+        targetValue = if (selected) activeColor.copy(alpha = 0.24f) else Color.Transparent,
+        label = "segmentChipBg"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (selected) activeColor.copy(alpha = 0.55f) else Color.Transparent,
+        label = "segmentChipBorder"
+    )
+
     Row(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
-            .background(if (selected) activeColor.copy(alpha = 0.22f) else Color.Transparent)
-            .border(
-                width = 1.dp,
-                color = if (selected) activeColor.copy(alpha = 0.45f) else Color.Transparent,
-                shape = RoundedCornerShape(12.dp)
-            )
+            .background(bgColor)
+            .border(width = 1.dp, color = borderColor, shape = RoundedCornerShape(12.dp))
             .glassPressScale(onClick)
             .padding(horizontal = 10.dp, vertical = 9.dp),
         horizontalArrangement = Arrangement.Center,
@@ -563,6 +1179,8 @@ private fun ProfileSegmentChip(
         Spacer(modifier = Modifier.width(6.dp))
         Text(
             text = if (isLiveNetwork) "$label •" else label,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             style = TextStyle(
                 fontSize = 12.sp,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
@@ -619,7 +1237,7 @@ private fun DailyUsageSummaryCard(
                     modifier = Modifier
                         .size(34.dp)
                         .clip(CircleShape)
-                        .background(Color(0x551E222B))
+                        .background(Color(0x551C2230))
                         .border(1.dp, FlowGuardColors.GlassBorderDim, CircleShape)
                 ) {
                     Icon(
@@ -653,7 +1271,7 @@ private fun DailyUsageSummaryCard(
                 )
             }
 
-            if (speedStats.isVpnRunning) {
+            if (speedStats.isServiceRunning) {
                 Spacer(modifier = Modifier.height(10.dp))
                 Text(
                     text = "Current session: ↓ ${formatBytesTotal(speedStats.totalSessionRxBytes)}  ↑ ${formatBytesTotal(speedStats.totalSessionTxBytes)}",
@@ -667,12 +1285,11 @@ private fun DailyUsageSummaryCard(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Compact expandable Monthly History bar
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(14.dp))
-                    .background(Color(0x661E222B))
+                    .background(Color(0x661C2230))
                     .border(1.dp, FlowGuardColors.GlassBorderDim, RoundedCornerShape(14.dp))
                     .glassPressScale { showMonthlyHistory = !showMonthlyHistory }
                     .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -745,7 +1362,7 @@ private fun DailyUsageSummaryCard(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(12.dp))
-                                    .background(Color(0x44161920))
+                                    .background(Color(0x4D151A25))
                                     .border(1.dp, FlowGuardColors.GlassBorderDim, RoundedCornerShape(12.dp))
                                     .padding(horizontal = 12.dp, vertical = 8.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -798,7 +1415,7 @@ private fun UsageMetricBox(
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(18.dp))
-            .background(Color(0x661B1E27))
+            .background(Color(0x661B2130))
             .border(1.dp, FlowGuardColors.GlassBorderDim, RoundedCornerShape(18.dp))
             .padding(12.dp)
     ) {

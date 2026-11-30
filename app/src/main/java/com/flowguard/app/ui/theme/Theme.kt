@@ -11,29 +11,39 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
 object FlowGuardColors {
-    val ObsidianBg = Color(0xFF0A0B0E)
-    val CharcoalSurface = Color(0xFF13161C)
-    val SmokedGlassTop = Color(0xCC1B1F27)
-    val SmokedGlassBottom = Color(0xD9101218)
-    val GlassBorderBright = Color(0x36FFFFFF)
-    val GlassBorderDim = Color(0x14FFFFFF)
+    val ObsidianBg = Color(0xFF07090E)
+    val CharcoalSurface = Color(0xFF121620)
 
-    // Official Brand Palette from Spec Sheet
+    // Vivid Smoked Glass Surfaces
+    val SmokedGlassTop = Color(0xCC212736)
+    val SmokedGlassMid = Color(0xBF151A25)
+    val SmokedGlassBottom = Color(0xD90E121A)
+    val GlassBorderBright = Color(0x4DFFFFFF)
+    val GlassBorderMid = Color(0x26FFFFFF)
+    val GlassBorderDim = Color(0x14FFFFFF)
+    val GlassSpecularHighlight = Color(0x38FFFFFF)
+    val GlassSheen = Color(0x1CFFFFFF)
+
+    // Official Brand Palette (#26D5BE Teal, #FF7043 / #FF3D00 Amber, #1A237E Cyber Blue)
     val TealAccent = Color(0xFF26D5BE)
-    val TealSoft = Color(0xFF5CE6D4)
-    val TealGlow = Color(0x3026D5BE)
+    val TealSoft = Color(0xFF66EFE0)
+    val TealGlow = Color(0x4226D5BE)
 
     val AmberAccent = Color(0xFFFF7043)
     val AmberDeep = Color(0xFFFF3D00)
-    val AmberSoft = Color(0xFFFF9673)
-    val AmberGlow = Color(0x38FF7043)
+    val AmberSoft = Color(0xFFFF9B7A)
+    val AmberGlow = Color(0x45FF7043)
 
     val CyberBlue = Color(0xFF1A237E)
-    val DangerRed = Color(0xFFE8534A)
-    val TextPrimary = Color(0xFFF3F5F8)
-    val TextSecondary = Color(0xFF9AA2B1)
-    val TextMuted = Color(0xFF646C7C)
-    val TrackDark = Color(0xFF1E222B)
+    val CyberBlueGlow = Color(0x44283593)
+    val WarpCyan = Color(0xFF38BDF8)
+    val WarpGlow = Color(0x3A38BDF8)
+
+    val DangerRed = Color(0xFFEF5350)
+    val TextPrimary = Color(0xFFF5F7FB)
+    val TextSecondary = Color(0xFFA3ACC0)
+    val TextMuted = Color(0xFF6A748A)
+    val TrackDark = Color(0xFF161B26)
 }
 
 private val FlowGuardDarkColorScheme = darkColorScheme(
@@ -46,7 +56,7 @@ private val FlowGuardDarkColorScheme = darkColorScheme(
     onBackground = FlowGuardColors.TextPrimary,
     surface = FlowGuardColors.CharcoalSurface,
     onSurface = FlowGuardColors.TextPrimary,
-    surfaceVariant = Color(0xFF1A1E26),
+    surfaceVariant = Color(0xFF1A1F2C),
     onSurfaceVariant = FlowGuardColors.TextSecondary,
     error = FlowGuardColors.DangerRed,
     outline = FlowGuardColors.GlassBorderBright

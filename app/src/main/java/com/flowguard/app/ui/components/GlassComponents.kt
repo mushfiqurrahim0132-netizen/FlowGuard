@@ -1,10 +1,19 @@
 package com.flowguard.app.ui.components
 
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -31,10 +40,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -45,6 +57,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -55,6 +69,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.TextStyle
@@ -65,29 +80,54 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.flowguard.app.ui.theme.FlowGuardColors
+import kotlinx.coroutines.delay
 import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.cos
 import kotlin.math.log10
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 // 20 MB/s = 20 * 1024 KB/s = 20 * 8192 Kbps = 163_840 Kbps
 const val MAX_SLIDER_KBPS = 163_840
 
+/**
+ * Tactile spring scale + subtle glass specular flash when tapped.
+ */
 fun Modifier.glassPressScale(onClick: () -> Unit): Modifier = composed {
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (isPressed) 0.96f else 1f,
+        targetValue = if (isPressed) 0.962f else 1f,
         animationSpec = spring(
             dampingRatio = Spring.DampingRatioMediumBouncy,
             stiffness = Spring.StiffnessMedium
         ),
         label = "glassPressScale"
     )
+    val flashAlpha by animateFloatAsState(
+        targetValue = if (isPressed) 0.14f else 0f,
+        animationSpec = tween(140),
+        label = "glassPressFlash"
+    )
+
     this
         .graphicsLayer {
             scaleX = scale
             scaleY = scale
+        }
+        .drawWithContent {
+            drawContent()
+            if (flashAlpha > 0.005f) {
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(Color.White.copy(alpha = flashAlpha), Color.Transparent),
+                        center = Offset(size.width * 0.5f, size.height * 0.5f),
+                        radius = size.maxDimension * 0.85f
+                    )
+                )
+            }
         }
         .clickable(
             interactionSource = interactionSource,
@@ -96,63 +136,164 @@ fun Modifier.glassPressScale(onClick: () -> Unit): Modifier = composed {
         )
 }
 
+/**
+ * Lightweight GPU-accelerated staggered floating-in animation for scrolling lists & dashboard cards.
+ * Uses only graphicsLayer (zero re-layout) so fast scrolling remains completely lag-free.
+ */
+@Composable
+fun GlassRevealItem(
+    index: Int = 0,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    val progress = remember { Animatable(0f) }
+
+    LaunchedEffect(Unit) {
+        val staggerMs = (index.coerceIn(0, 6) * 28L)
+        if (staggerMs > 0L) delay(staggerMs)
+        progress.animateTo(
+            targetValue = 1f,
+            animationSpec = spring(
+                dampingRatio = 0.82f,
+                stiffness = Spring.StiffnessMediumLow
+            )
+        )
+    }
+
+    Box(
+        modifier = modifier.graphicsLayer {
+            val p = progress.value
+            alpha = p.coerceIn(0f, 1f)
+            translationY = (1f - p) * 26f
+            val s = 0.972f + (0.028f * p)
+            scaleX = s
+            scaleY = s
+        }
+    ) {
+        content()
+    }
+}
+
+/**
+ * Animated ambient aurora backdrop that gives all frosted glass cards vivid luminous depth.
+ */
 @Composable
 fun ObsidianAmbientBackdrop(
     modifier: Modifier = Modifier,
     content: @Composable BoxScope.() -> Unit
 ) {
+    val infiniteTransition = rememberInfiniteTransition(label = "auroraDrift")
+    val phase by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = (2.0 * PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 16_000, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "auroraPhase"
+    )
+
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(FlowGuardColors.ObsidianBg)
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
+            val dx = sin(phase) * size.width * 0.08f
+            val dy = cos(phase) * size.height * 0.05f
+
+            val tealCenter = Offset(size.width * 0.16f + dx, size.height * 0.12f + dy)
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(FlowGuardColors.TealGlow, Color.Transparent),
-                    center = Offset(size.width * 0.15f, size.height * 0.12f),
+                    center = tealCenter,
+                    radius = size.width * 0.88f
+                ),
+                radius = size.width * 0.88f,
+                center = tealCenter
+            )
+
+            val cyberCenter = Offset(size.width * 0.82f - dx * 0.7f, size.height * 0.36f + dy)
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(FlowGuardColors.CyberBlueGlow, Color.Transparent),
+                    center = cyberCenter,
                     radius = size.width * 0.85f
                 ),
                 radius = size.width * 0.85f,
-                center = Offset(size.width * 0.15f, size.height * 0.12f)
+                center = cyberCenter
             )
+
+            val amberCenter = Offset(size.width * 0.84f - dx, size.height * 0.80f - dy)
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(FlowGuardColors.AmberGlow, Color.Transparent),
-                    center = Offset(size.width * 0.88f, size.height * 0.78f),
-                    radius = size.width * 0.95f
+                    center = amberCenter,
+                    radius = size.width * 0.92f
                 ),
-                radius = size.width * 0.95f,
-                center = Offset(size.width * 0.88f, size.height * 0.78f)
+                radius = size.width * 0.92f,
+                center = amberCenter
             )
         }
         content()
     }
 }
 
+/**
+ * Multi-layered Vivid Frosted Glass Card with top specular refraction, inner ambient glow,
+ * and automatic light-shimmer sweep when shimmerTrigger activates.
+ */
 @Composable
 fun SmokedGlassCard(
     modifier: Modifier = Modifier,
     cornerRadius: Dp = 26.dp,
     accentGlow: Color? = null,
+    shimmerTrigger: Boolean = false,
     contentPadding: Dp = 18.dp,
     content: @Composable BoxScope.() -> Unit
 ) {
     val shape = RoundedCornerShape(cornerRadius)
-    val glassFill = remember(accentGlow) {
+
+    val animatedBorderTop by animateColorAsState(
+        targetValue = accentGlow?.copy(alpha = 0.62f) ?: FlowGuardColors.GlassBorderBright,
+        animationSpec = tween(280),
+        label = "glassBorderTop"
+    )
+    val animatedGlowTint by animateColorAsState(
+        targetValue = accentGlow?.copy(alpha = 0.16f) ?: Color.Transparent,
+        animationSpec = tween(320),
+        label = "glassInnerGlow"
+    )
+
+    val shimmerProgress = remember { Animatable(-0.5f) }
+    var previousTrigger by remember { mutableStateOf(shimmerTrigger) }
+    LaunchedEffect(shimmerTrigger) {
+        if (shimmerTrigger && !previousTrigger) {
+            shimmerProgress.snapTo(-0.45f)
+            shimmerProgress.animateTo(
+                targetValue = 1.45f,
+                animationSpec = tween(durationMillis = 680, easing = FastOutSlowInEasing)
+            )
+        }
+        previousTrigger = shimmerTrigger
+    }
+
+    val glassFill = remember {
         Brush.verticalGradient(
             colors = listOf(
                 FlowGuardColors.SmokedGlassTop,
+                FlowGuardColors.SmokedGlassMid,
                 FlowGuardColors.SmokedGlassBottom
             )
         )
     }
-    val borderBrush = remember(accentGlow) {
+
+    val borderBrush = remember(animatedBorderTop) {
         Brush.linearGradient(
             colors = listOf(
-                accentGlow?.copy(alpha = 0.45f) ?: FlowGuardColors.GlassBorderBright,
+                animatedBorderTop,
                 FlowGuardColors.GlassBorderDim,
-                FlowGuardColors.GlassBorderBright.copy(alpha = 0.22f)
+                FlowGuardColors.GlassBorderMid
             )
         )
     }
@@ -161,53 +302,248 @@ fun SmokedGlassCard(
         modifier = modifier
             .clip(shape)
             .background(glassFill)
+            .drawBehind {
+                // Soft diagonal glass sheen
+                drawRect(
+                    brush = Brush.linearGradient(
+                        colors = listOf(
+                            FlowGuardColors.GlassSheen,
+                            Color.Transparent,
+                            Color(0x0BFFFFFF)
+                        ),
+                        start = Offset(0f, 0f),
+                        end = Offset(size.width * 0.75f, size.height)
+                    )
+                )
+                // Inner ambient radial glow when active
+                if (animatedGlowTint.alpha > 0.005f) {
+                    drawRect(
+                        brush = Brush.radialGradient(
+                            colors = listOf(animatedGlowTint, Color.Transparent),
+                            center = Offset(size.width * 0.18f, size.height * 0.12f),
+                            radius = size.maxDimension * 0.95f
+                        )
+                    )
+                }
+                // Top specular glass rim reflection
+                drawLine(
+                    brush = Brush.horizontalGradient(
+                        colors = listOf(
+                            Color.Transparent,
+                            FlowGuardColors.GlassSpecularHighlight,
+                            Color.Transparent
+                        )
+                    ),
+                    start = Offset(size.width * 0.08f, 1.dp.toPx()),
+                    end = Offset(size.width * 0.92f, 1.dp.toPx()),
+                    strokeWidth = 1.2.dp.toPx()
+                )
+            }
+            .drawWithContent {
+                drawContent()
+                val s = shimmerProgress.value
+                if (s > -0.4f && s < 1.4f) {
+                    val bandWidth = size.width * 0.42f
+                    val startX = s * size.width - bandWidth * 0.5f
+                    val shimmerColor = accentGlow?.copy(alpha = 0.24f) ?: Color.White.copy(alpha = 0.20f)
+                    drawRect(
+                        brush = Brush.linearGradient(
+                            colors = listOf(Color.Transparent, shimmerColor, Color.Transparent),
+                            start = Offset(startX, 0f),
+                            end = Offset(startX + bandWidth, size.height)
+                        )
+                    )
+                }
+            }
             .border(width = 1.dp, brush = borderBrush, shape = shape)
             .padding(contentPadding),
         content = content
     )
 }
 
+/**
+ * Vivid Glass Toggle Switch with explicit Off/On icons inside the thumb + crisp track indicators.
+ * Fixes the blank / plain-circle appearance before turning on.
+ */
 @Composable
 fun GlassToggleSwitch(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
-    activeColor: Color = FlowGuardColors.AmberAccent
+    activeColor: Color = FlowGuardColors.AmberAccent,
+    checkedIcon: ImageVector = Icons.Rounded.Check,
+    uncheckedIcon: ImageVector = Icons.Rounded.Close
 ) {
     val thumbOffset by animateDpAsState(
-        targetValue = if (checked) 24.dp else 4.dp,
+        targetValue = if (checked) 28.dp else 4.dp,
         animationSpec = spring(
             dampingRatio = Spring.DampingRatioMediumBouncy,
             stiffness = Spring.StiffnessMediumLow
         ),
         label = "toggleThumbOffset"
     )
+    val trackBg by animateColorAsState(
+        targetValue = if (checked) activeColor.copy(alpha = 0.26f) else Color(0xFF141822),
+        animationSpec = tween(220),
+        label = "toggleTrackBg"
+    )
     val thumbColor by animateColorAsState(
-        targetValue = if (checked) activeColor else Color(0xFF424856),
+        targetValue = if (checked) activeColor else Color(0xFF2B3242),
         animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
         label = "toggleThumbColor"
     )
     val trackBorder by animateColorAsState(
-        targetValue = if (checked) activeColor.copy(alpha = 0.45f) else FlowGuardColors.GlassBorderBright,
+        targetValue = if (checked) activeColor.copy(alpha = 0.78f) else FlowGuardColors.GlassBorderBright,
+        animationSpec = tween(220),
         label = "toggleTrackBorder"
+    )
+    val thumbGlowAlpha by animateFloatAsState(
+        targetValue = if (checked) 0.45f else 0f,
+        animationSpec = tween(260),
+        label = "toggleThumbGlow"
     )
 
     Box(
         modifier = modifier
-            .width(54.dp)
+            .width(58.dp)
             .height(32.dp)
             .clip(CircleShape)
-            .background(FlowGuardColors.TrackDark)
+            .background(trackBg)
             .border(1.dp, trackBorder, CircleShape)
             .glassPressScale { onCheckedChange(!checked) },
         contentAlignment = Alignment.CenterStart
     ) {
+        // Explicit I / O indicators inside the glass track
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(2.2.dp)
+                    .height(9.dp)
+                    .clip(CircleShape)
+                    .background(if (checked) activeColor.copy(alpha = 0.9f) else Color.Transparent)
+            )
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .border(
+                        width = 1.4.dp,
+                        color = if (!checked) FlowGuardColors.TextMuted.copy(alpha = 0.72f) else Color.Transparent,
+                        shape = CircleShape
+                    )
+            )
+        }
+
+        // Animated glossy thumb with clear On/Off icon
         Box(
             modifier = Modifier
                 .offset(x = thumbOffset)
                 .size(24.dp)
+                .drawBehind {
+                    if (thumbGlowAlpha > 0.01f) {
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(activeColor.copy(alpha = thumbGlowAlpha), Color.Transparent),
+                                radius = size.width * 0.95f
+                            ),
+                            radius = size.width * 0.95f
+                        )
+                    }
+                }
                 .clip(CircleShape)
                 .background(thumbColor)
+                .border(
+                    width = 0.9.dp,
+                    color = if (checked) Color.White.copy(alpha = 0.52f) else Color.White.copy(alpha = 0.22f),
+                    shape = CircleShape
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Crossfade(
+                targetState = checked,
+                animationSpec = tween(180),
+                label = "toggleIconCrossfade"
+            ) { isOn ->
+                Icon(
+                    imageVector = if (isOn) checkedIcon else uncheckedIcon,
+                    contentDescription = if (isOn) "On" else "Off",
+                    tint = if (isOn) Color.White else FlowGuardColors.TextSecondary,
+                    modifier = Modifier.size(14.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun DeveloperFooterBadge(modifier: Modifier = Modifier) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(top = 14.dp, bottom = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Box(
+            modifier = Modifier
+                .width(72.dp)
+                .height(2.dp)
+                .clip(CircleShape)
+                .background(
+                    Brush.horizontalGradient(
+                        listOf(
+                            Color.Transparent,
+                            FlowGuardColors.TealAccent.copy(alpha = 0.75f),
+                            FlowGuardColors.AmberAccent.copy(alpha = 0.75f),
+                            Color.Transparent
+                        )
+                    )
+                )
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        Row(
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(Color(0xB31E2433), Color(0xCC11151E))
+                    )
+                )
+                .border(
+                    width = 1.dp,
+                    brush = Brush.linearGradient(
+                        listOf(FlowGuardColors.GlassBorderBright, FlowGuardColors.GlassBorderDim)
+                    ),
+                    shape = CircleShape
+                )
+                .padding(horizontal = 16.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(FlowGuardColors.TealAccent)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "Developed by Hriddhi",
+                style = TextStyle(
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.4.sp,
+                    color = FlowGuardColors.TextPrimary
+                )
+            )
+        }
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = "FlowGuard • NetPulse v1.2",
+            style = TextStyle(fontSize = 10.sp, color = FlowGuardColors.TextMuted)
         )
     }
 }
@@ -256,10 +592,10 @@ fun GlassTickSlider(
                 modifier = if (showManualInput) {
                     Modifier
                         .clip(RoundedCornerShape(10.dp))
-                        .background(Color(0x551E222B))
-                        .border(1.dp, FlowGuardColors.GlassBorderDim, RoundedCornerShape(10.dp))
+                        .background(Color(0x661C2230))
+                        .border(1.dp, FlowGuardColors.GlassBorderMid, RoundedCornerShape(10.dp))
                         .glassPressScale { showInputDialog = true }
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                        .padding(horizontal = 9.dp, vertical = 4.dp)
                 } else {
                     Modifier
                 }
@@ -321,17 +657,24 @@ fun GlassTickSlider(
                 val corner = CornerRadius(trackHeight / 2f, trackHeight / 2f)
 
                 drawRoundRect(
-                    color = Color(0xFF171A22),
+                    color = Color(0xFF151924),
                     topLeft = Offset(0f, trackTop),
                     size = Size(size.width, trackHeight),
                     cornerRadius = corner
+                )
+                drawRoundRect(
+                    color = FlowGuardColors.GlassBorderDim,
+                    topLeft = Offset(0f, trackTop),
+                    size = Size(size.width, trackHeight),
+                    cornerRadius = corner,
+                    style = Stroke(width = 0.8.dp.toPx())
                 )
 
                 val fillWidth = (size.width * animatedFraction).coerceIn(0f, size.width)
                 if (fillWidth > 2f) {
                     drawRoundRect(
                         brush = Brush.horizontalGradient(
-                            colors = listOf(accentColor.copy(alpha = 0.25f), accentColor.copy(alpha = 0.85f))
+                            colors = listOf(accentColor.copy(alpha = 0.30f), accentColor.copy(alpha = 0.92f))
                         ),
                         topLeft = Offset(0f, trackTop),
                         size = Size(fillWidth, trackHeight),
@@ -347,7 +690,7 @@ fun GlassTickSlider(
                     val isMajor = i % 6 == 0
                     drawLine(
                         color = if (i / tickCount.toFloat() <= animatedFraction) {
-                            accentColor.copy(alpha = 0.7f)
+                            accentColor.copy(alpha = 0.78f)
                         } else {
                             FlowGuardColors.TextMuted.copy(alpha = 0.45f)
                         },
@@ -360,9 +703,9 @@ fun GlassTickSlider(
                 val markerX = fillWidth.coerceIn(3.dp.toPx(), size.width - 3.dp.toPx())
                 drawRoundRect(
                     color = Color.White,
-                    topLeft = Offset(markerX - 2.dp.toPx(), trackTop - 2.dp.toPx()),
-                    size = Size(4.dp.toPx(), trackHeight + 4.dp.toPx()),
-                    cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx())
+                    topLeft = Offset(markerX - 2.2.dp.toPx(), trackTop - 2.dp.toPx()),
+                    size = Size(4.4.dp.toPx(), trackHeight + 4.dp.toPx()),
+                    cornerRadius = CornerRadius(2.2.dp.toPx(), 2.2.dp.toPx())
                 )
             }
         }
@@ -435,13 +778,13 @@ fun CustomSpeedInputDialog(
                         modifier = Modifier
                             .weight(1f)
                             .clip(RoundedCornerShape(14.dp))
-                            .background(Color(0xFF151820))
-                            .border(1.dp, accentColor.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+                            .background(Color(0xFF131722))
+                            .border(1.dp, accentColor.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
                             .padding(horizontal = 14.dp, vertical = 12.dp)
                     ) {
                         if (textValue.isEmpty()) {
                             Text(
-                                text = if (useMB) "e.g. 2.5" else "e.g. 512",
+                                text = if (useMB) "e.g. 8.0" else "e.g. 512",
                                 style = TextStyle(fontSize = 15.sp, color = FlowGuardColors.TextMuted)
                             )
                         }
@@ -464,7 +807,6 @@ fun CustomSpeedInputDialog(
                         )
                     }
 
-                    // Unit Toggle: KB/s or MB/s
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(14.dp))
@@ -477,7 +819,7 @@ fun CustomSpeedInputDialog(
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(11.dp))
-                                    .background(if (selected) accentColor.copy(alpha = 0.25f) else Color.Transparent)
+                                    .background(if (selected) accentColor.copy(alpha = 0.28f) else Color.Transparent)
                                     .clickable { useMB = isMbOption }
                                     .padding(horizontal = 10.dp, vertical = 8.dp)
                             ) {
@@ -593,7 +935,7 @@ fun LiveSpeedGaugeAndSparkline(
                     val insetInner = strokeOuter + 9.dp.toPx()
 
                     drawArc(
-                        color = Color(0xFF1D212B),
+                        color = Color(0xFF1A1F2C),
                         startAngle = 135f,
                         sweepAngle = 270f,
                         useCenter = false,
@@ -616,7 +958,7 @@ fun LiveSpeedGaugeAndSparkline(
                     }
 
                     drawArc(
-                        color = Color(0xFF1D212B),
+                        color = Color(0xFF1A1F2C),
                         startAngle = 135f,
                         sweepAngle = 270f,
                         useCenter = false,
@@ -733,7 +1075,7 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawSparkline(
     drawPath(
         path = fillPath,
         brush = Brush.verticalGradient(
-            colors = listOf(lineColor.copy(alpha = 0.24f), Color.Transparent)
+            colors = listOf(lineColor.copy(alpha = 0.26f), Color.Transparent)
         )
     )
     drawPath(
@@ -786,7 +1128,7 @@ private fun SpeedStatLine(
 
 fun kbpsToFraction(kbps: Int, maxKbps: Int): Float {
     if (kbps <= 0) return 0f
-    val minLog = log10(64f) // 8 KB/s
+    val minLog = log10(64f)
     val maxLog = log10(maxKbps.toFloat())
     val curLog = log10(kbps.coerceIn(64, maxKbps).toFloat())
     return ((curLog - minLog) / (maxLog - minLog)).coerceIn(0.03f, 1f)
@@ -827,7 +1169,7 @@ fun formatRate(bytesPerSec: Long): String {
 
 fun formatRateShort(bytesPerSec: Long): String {
     return when {
-        bytesPerSec < 1024L -> "${bytesPerSec} B/s"
+        bytesPerSec < 1024L -> "$bytesPerSec B/s"
         bytesPerSec < 1024L * 1024L -> String.format(Locale.US, "%.0f KB/s", bytesPerSec / 1024.0)
         else -> String.format(Locale.US, "%.1f MB/s", bytesPerSec / (1024.0 * 1024.0))
     }

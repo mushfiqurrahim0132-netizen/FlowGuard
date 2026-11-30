@@ -26,7 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -34,6 +34,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CellTower
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Wifi
@@ -70,6 +71,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.flowguard.app.data.AppRule
 import com.flowguard.app.data.FlowGuardConfig
 import com.flowguard.app.data.RulesRepository
+import com.flowguard.app.ui.components.DeveloperFooterBadge
+import com.flowguard.app.ui.components.GlassRevealItem
 import com.flowguard.app.ui.components.GlassTickSlider
 import com.flowguard.app.ui.components.GlassToggleSwitch
 import com.flowguard.app.ui.components.MAX_SLIDER_KBPS
@@ -170,8 +173,8 @@ fun AppListScreen(
             Box(
                 modifier = Modifier
                     .clip(CircleShape)
-                    .background(Color(0xB3161920))
-                    .border(1.dp, FlowGuardColors.GlassBorderDim, CircleShape)
+                    .background(Color(0xB3161B26))
+                    .border(1.dp, FlowGuardColors.GlassBorderMid, CircleShape)
                     .padding(horizontal = 12.dp, vertical = 7.dp)
             ) {
                 Text(
@@ -209,28 +212,35 @@ fun AppListScreen(
                 contentPadding = PaddingValues(bottom = 108.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                items(
+                itemsIndexed(
                     items = filteredApps,
-                    key = { it.packageName },
-                    contentType = { "app_rule_card" }
-                ) { app ->
+                    key = { _, item -> item.packageName },
+                    contentType = { _, _ -> "app_rule_card" }
+                ) { index, app ->
                     val rule = config.appRules[app.packageName]
                         ?: AppRule(packageName = app.packageName)
 
-                    AppRuleRowCard(
-                        app = app,
-                        rule = rule,
-                        packageManager = packageManager,
-                        expanded = expandedPkg == app.packageName,
-                        onExpandToggle = {
-                            expandedPkg = if (expandedPkg == app.packageName) null else app.packageName
-                        },
-                        onUpdateRule = { updated ->
-                            scope.launch {
-                                rulesRepository.setAppRule(updated)
+                    // Subtle GPU float-in (staggered only on first visible viewport so fast scrolling stays 60/120fps)
+                    GlassRevealItem(index = if (index < 6) index else 0) {
+                        AppRuleRowCard(
+                            app = app,
+                            rule = rule,
+                            packageManager = packageManager,
+                            expanded = expandedPkg == app.packageName,
+                            onExpandToggle = {
+                                expandedPkg = if (expandedPkg == app.packageName) null else app.packageName
+                            },
+                            onUpdateRule = { updated ->
+                                scope.launch {
+                                    rulesRepository.setAppRule(updated)
+                                }
                             }
-                        }
-                    )
+                        )
+                    }
+                }
+
+                item(key = "apps_dev_footer") {
+                    DeveloperFooterBadge()
                 }
             }
         }
@@ -246,8 +256,8 @@ private fun AppSearchBar(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(18.dp))
-            .background(Color(0xBF151820))
-            .border(1.dp, FlowGuardColors.GlassBorderBright.copy(alpha = 0.25f), RoundedCornerShape(18.dp))
+            .background(Color(0xBF151A25))
+            .border(1.dp, FlowGuardColors.GlassBorderBright.copy(alpha = 0.30f), RoundedCornerShape(18.dp))
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -335,7 +345,7 @@ private fun AppRuleRowCard(
             rule.downloadLimitKbps > 0 || rule.uploadLimitKbps > 0 -> {
                 val dl = if (rule.downloadLimitKbps > 0) "↓ ${formatSpeedCapLabel(rule.downloadLimitKbps)}" else "↓ Global"
                 val ul = if (rule.uploadLimitKbps > 0) "↑ ${formatSpeedCapLabel(rule.uploadLimitKbps)}" else "↑ Global"
-                "$dl  •  $ul"
+                "Override • $dl  $ul"
             }
             else -> "Using global limits"
         }
@@ -351,6 +361,7 @@ private fun AppRuleRowCard(
     SmokedGlassCard(
         cornerRadius = 22.dp,
         accentGlow = glowColor,
+        shimmerTrigger = rule.isBlocked || rule.downloadLimitKbps > 0 || rule.uploadLimitKbps > 0,
         contentPadding = 14.dp,
         modifier = Modifier
             .fillMaxWidth()
@@ -367,7 +378,8 @@ private fun AppRuleRowCard(
                     modifier = Modifier
                         .size(42.dp)
                         .clip(RoundedCornerShape(12.dp))
-                        .background(Color(0xFF1A1D26)),
+                        .background(Color(0xFF1A1F2C))
+                        .border(1.dp, FlowGuardColors.GlassBorderDim, RoundedCornerShape(12.dp)),
                     contentAlignment = Alignment.Center
                 ) {
                     val bmp = iconBitmap
@@ -426,7 +438,9 @@ private fun AppRuleRowCard(
                         onCheckedChange = { blocked ->
                             onUpdateRule(rule.copy(isBlocked = blocked))
                         },
-                        activeColor = FlowGuardColors.DangerRed
+                        activeColor = FlowGuardColors.DangerRed,
+                        checkedIcon = Icons.Rounded.Block,
+                        uncheckedIcon = Icons.Rounded.Check
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -438,7 +452,7 @@ private fun AppRuleRowCard(
                         )
                         Spacer(modifier = Modifier.width(2.dp))
                         Text(
-                            text = if (rule.isBlocked) "Blocked" else "Block",
+                            text = if (rule.isBlocked) "Blocked" else "Allow",
                             style = TextStyle(
                                 fontSize = 10.sp,
                                 color = if (rule.isBlocked) FlowGuardColors.DangerRed else FlowGuardColors.TextMuted
@@ -458,7 +472,6 @@ private fun AppRuleRowCard(
                         .fillMaxWidth()
                         .padding(top = 14.dp)
                 ) {
-                    // Per-App Wi-Fi & Mobile Data Access Toggles
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -490,7 +503,7 @@ private fun AppRuleRowCard(
                             onUpdateRule(rule.copy(downloadLimitKbps = dl, uploadLimitKbps = draftUl))
                         },
                         accentColor = FlowGuardColors.TealAccent,
-                        label = "App Download Limit",
+                        label = "App Download Override",
                         maxKbps = MAX_SLIDER_KBPS,
                         showManualInput = true
                     )
@@ -504,7 +517,7 @@ private fun AppRuleRowCard(
                             onUpdateRule(rule.copy(downloadLimitKbps = draftDl, uploadLimitKbps = ul))
                         },
                         accentColor = FlowGuardColors.AmberAccent,
-                        label = "App Upload Limit",
+                        label = "App Upload Override",
                         maxKbps = MAX_SLIDER_KBPS,
                         showManualInput = true
                     )
@@ -519,7 +532,7 @@ private fun AppRuleRowCard(
                                 text = "Reset to Global",
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(Color(0x551E222B))
+                                    .background(Color(0x551C2230))
                                     .border(1.dp, FlowGuardColors.GlassBorderDim, RoundedCornerShape(10.dp))
                                     .glassPressScale {
                                         draftDl = 0
@@ -557,8 +570,8 @@ private fun NetworkAccessChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val bgColor = if (allowed) activeColor.copy(alpha = 0.16f) else FlowGuardColors.DangerRed.copy(alpha = 0.16f)
-    val borderColor = if (allowed) activeColor.copy(alpha = 0.45f) else FlowGuardColors.DangerRed.copy(alpha = 0.45f)
+    val bgColor = if (allowed) activeColor.copy(alpha = 0.18f) else FlowGuardColors.DangerRed.copy(alpha = 0.18f)
+    val borderColor = if (allowed) activeColor.copy(alpha = 0.50f) else FlowGuardColors.DangerRed.copy(alpha = 0.50f)
     val tint = if (allowed) activeColor else FlowGuardColors.DangerRed
 
     Row(

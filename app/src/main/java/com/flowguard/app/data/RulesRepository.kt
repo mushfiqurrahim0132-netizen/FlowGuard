@@ -26,6 +26,11 @@ enum class NetworkType {
     NONE
 }
 
+enum class EncryptionMode {
+    WARP_AUTO,
+    CUSTOM_WIREGUARD
+}
+
 data class GlobalLimits(
     val wifiDownloadKbps: Int = 0,
     val wifiUploadKbps: Int = 0,
@@ -43,6 +48,38 @@ data class AppRule(
     val isExempt: Boolean = false
 )
 
+data class WarpCredentials(
+    val privateKeyBase64: String = "",
+    val publicKeyBase64: String = "",
+    val peerPublicKeyBase64: String = "",
+    val endpointHost: String = "162.159.192.1",
+    val endpointPort: Int = 2408,
+    val localIpv4: String = "172.16.0.2",
+    val clientIdBase64: String = "",
+    val accountId: String = ""
+) {
+    val isValid: Boolean
+        get() = privateKeyBase64.isNotBlank() &&
+            peerPublicKeyBase64.isNotBlank() &&
+            localIpv4.isNotBlank()
+}
+
+data class CustomWireGuardConfig(
+    val privateKeyBase64: String = "",
+    val peerPublicKeyBase64: String = "",
+    val presharedKeyBase64: String = "",
+    val endpoint: String = "",
+    val localIpv4: String = "10.0.0.2",
+    val dnsServer: String = "1.1.1.1",
+    val mtu: Int = 1280
+) {
+    val isValid: Boolean
+        get() = privateKeyBase64.isNotBlank() &&
+            peerPublicKeyBase64.isNotBlank() &&
+            endpoint.contains(":") &&
+            localIpv4.isNotBlank()
+}
+
 data class DailyUsageStats(
     val dateEpochDay: Long = LocalDate.now().toEpochDay(),
     val wifiRxBytes: Long = 0L,
@@ -58,7 +95,11 @@ data class DailyUsageStats(
 data class FlowGuardConfig(
     val globalLimits: GlobalLimits = GlobalLimits(),
     val appRules: Map<String, AppRule> = emptyMap(),
-    val vpnEnabled: Boolean = false,
+    val shaperEnabled: Boolean = false,
+    val encryptionEnabled: Boolean = false,
+    val encryptionMode: EncryptionMode = EncryptionMode.WARP_AUTO,
+    val warpCredentials: WarpCredentials = WarpCredentials(),
+    val customWireGuard: CustomWireGuardConfig = CustomWireGuardConfig(),
     val autoStartOnBoot: Boolean = false
 )
 
@@ -70,7 +111,11 @@ class RulesRepository private constructor(private val context: Context) {
         val MOBILE_DL_KBPS = intPreferencesKey("mobile_dl_kbps")
         val MOBILE_UL_KBPS = intPreferencesKey("mobile_ul_kbps")
         val APP_RULES_JSON = stringPreferencesKey("app_rules_json")
-        val VPN_ENABLED = booleanPreferencesKey("vpn_enabled")
+        val SHAPER_ENABLED = booleanPreferencesKey("shaper_enabled")
+        val ENCRYPTION_ENABLED = booleanPreferencesKey("encryption_enabled")
+        val ENCRYPTION_MODE = stringPreferencesKey("encryption_mode")
+        val WARP_CREDS_JSON = stringPreferencesKey("warp_creds_json")
+        val CUSTOM_WG_JSON = stringPreferencesKey("custom_wg_json")
         val AUTO_START_ON_BOOT = booleanPreferencesKey("auto_start_on_boot")
         val USAGE_EPOCH_DAY = longPreferencesKey("usage_epoch_day")
         val USAGE_WIFI_RX = longPreferencesKey("usage_wifi_rx")
@@ -90,6 +135,10 @@ class RulesRepository private constructor(private val context: Context) {
         }
 
     val configFlow: Flow<FlowGuardConfig> = safePreferences.map { prefs ->
+        val mode = runCatching {
+            EncryptionMode.valueOf(prefs[Keys.ENCRYPTION_MODE] ?: EncryptionMode.WARP_AUTO.name)
+        }.getOrDefault(EncryptionMode.WARP_AUTO)
+
         FlowGuardConfig(
             globalLimits = GlobalLimits(
                 wifiDownloadKbps = (prefs[Keys.WIFI_DL_KBPS] ?: 0).coerceAtLeast(0),
@@ -98,7 +147,11 @@ class RulesRepository private constructor(private val context: Context) {
                 mobileUploadKbps = (prefs[Keys.MOBILE_UL_KBPS] ?: 0).coerceAtLeast(0)
             ),
             appRules = parseAppRules(prefs[Keys.APP_RULES_JSON]),
-            vpnEnabled = prefs[Keys.VPN_ENABLED] ?: false,
+            shaperEnabled = prefs[Keys.SHAPER_ENABLED] ?: false,
+            encryptionEnabled = prefs[Keys.ENCRYPTION_ENABLED] ?: false,
+            encryptionMode = mode,
+            warpCredentials = parseWarpCredentials(prefs[Keys.WARP_CREDS_JSON]),
+            customWireGuard = parseCustomWireGuard(prefs[Keys.CUSTOM_WG_JSON]),
             autoStartOnBoot = prefs[Keys.AUTO_START_ON_BOOT] ?: false
         )
     }
@@ -124,7 +177,6 @@ class RulesRepository private constructor(private val context: Context) {
         val cutoffDay = today - 30L
         val map = parseUsageHistory(prefs[Keys.USAGE_HISTORY_JSON]).toMutableMap()
 
-        // Ensure today's live stats are reflected in the history list
         val storedDay = prefs[Keys.USAGE_EPOCH_DAY] ?: today
         if (storedDay == today) {
             val todayStats = DailyUsageStats(
@@ -144,6 +196,7 @@ class RulesRepository private constructor(private val context: Context) {
             .sortedByDescending { it.dateEpochDay }
     }
 
+    // Updating speed limits NEVER auto-enables VPN/Encryption
     suspend fun updateGlobalLimits(limits: GlobalLimits) {
         context.dataStore.edit { prefs ->
             prefs[Keys.WIFI_DL_KBPS] = limits.wifiDownloadKbps.coerceAtLeast(0)
@@ -153,6 +206,7 @@ class RulesRepository private constructor(private val context: Context) {
         }
     }
 
+    // Updating per-app rules NEVER auto-enables VPN/Encryption
     suspend fun setAppRule(rule: AppRule) {
         context.dataStore.edit { prefs ->
             val current = parseAppRules(prefs[Keys.APP_RULES_JSON]).toMutableMap()
@@ -183,9 +237,56 @@ class RulesRepository private constructor(private val context: Context) {
         }
     }
 
-    suspend fun setVpnEnabled(enabled: Boolean) {
+    suspend fun setShaperEnabled(enabled: Boolean) {
         context.dataStore.edit { prefs ->
-            prefs[Keys.VPN_ENABLED] = enabled
+            prefs[Keys.SHAPER_ENABLED] = enabled
+        }
+    }
+
+    suspend fun setEncryptionEnabled(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.ENCRYPTION_ENABLED] = enabled
+        }
+    }
+
+    suspend fun setEncryptionMode(mode: EncryptionMode) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.ENCRYPTION_MODE] = mode.name
+        }
+    }
+
+    suspend fun saveWarpCredentials(creds: WarpCredentials) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.WARP_CREDS_JSON] = JSONObject().apply {
+                put("priv", creds.privateKeyBase64)
+                put("pub", creds.publicKeyBase64)
+                put("peer", creds.peerPublicKeyBase64)
+                put("host", creds.endpointHost)
+                put("port", creds.endpointPort)
+                put("ip", creds.localIpv4)
+                put("cid", creds.clientIdBase64)
+                put("aid", creds.accountId)
+            }.toString()
+        }
+    }
+
+    suspend fun clearWarpCredentials() {
+        context.dataStore.edit { prefs ->
+            prefs.remove(Keys.WARP_CREDS_JSON)
+        }
+    }
+
+    suspend fun saveCustomWireGuardConfig(cfg: CustomWireGuardConfig) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.CUSTOM_WG_JSON] = JSONObject().apply {
+                put("priv", cfg.privateKeyBase64.trim())
+                put("peer", cfg.peerPublicKeyBase64.trim())
+                put("psk", cfg.presharedKeyBase64.trim())
+                put("ep", cfg.endpoint.trim())
+                put("ip", cfg.localIpv4.trim())
+                put("dns", cfg.dnsServer.trim())
+                put("mtu", cfg.mtu.coerceIn(1200, 1420))
+            }.toString()
         }
     }
 
@@ -203,7 +304,6 @@ class RulesRepository private constructor(private val context: Context) {
             val history = parseUsageHistory(prefs[Keys.USAGE_HISTORY_JSON]).toMutableMap()
 
             if (storedDay != today) {
-                // Archive previous day before resetting
                 val prevStats = DailyUsageStats(
                     dateEpochDay = storedDay,
                     wifiRxBytes = prefs[Keys.USAGE_WIFI_RX] ?: 0L,
@@ -235,7 +335,6 @@ class RulesRepository private constructor(private val context: Context) {
                 NetworkType.NONE -> Unit
             }
 
-            // Update today in history and prune older than 31 days
             val updatedToday = DailyUsageStats(
                 dateEpochDay = today,
                 wifiRxBytes = prefs[Keys.USAGE_WIFI_RX] ?: 0L,
@@ -306,6 +405,43 @@ class RulesRepository private constructor(private val context: Context) {
         return array.toString()
     }
 
+    private fun parseWarpCredentials(rawJson: String?): WarpCredentials {
+        if (rawJson.isNullOrBlank()) return WarpCredentials()
+        return try {
+            val obj = JSONObject(rawJson)
+            WarpCredentials(
+                privateKeyBase64 = obj.optString("priv", ""),
+                publicKeyBase64 = obj.optString("pub", ""),
+                peerPublicKeyBase64 = obj.optString("peer", ""),
+                endpointHost = obj.optString("host", "162.159.192.1"),
+                endpointPort = obj.optInt("port", 2408),
+                localIpv4 = obj.optString("ip", "172.16.0.2"),
+                clientIdBase64 = obj.optString("cid", ""),
+                accountId = obj.optString("aid", "")
+            )
+        } catch (_: Exception) {
+            WarpCredentials()
+        }
+    }
+
+    private fun parseCustomWireGuard(rawJson: String?): CustomWireGuardConfig {
+        if (rawJson.isNullOrBlank()) return CustomWireGuardConfig()
+        return try {
+            val obj = JSONObject(rawJson)
+            CustomWireGuardConfig(
+                privateKeyBase64 = obj.optString("priv", ""),
+                peerPublicKeyBase64 = obj.optString("peer", ""),
+                presharedKeyBase64 = obj.optString("psk", ""),
+                endpoint = obj.optString("ep", ""),
+                localIpv4 = obj.optString("ip", "10.0.0.2"),
+                dnsServer = obj.optString("dns", "1.1.1.1"),
+                mtu = obj.optInt("mtu", 1280)
+            )
+        } catch (_: Exception) {
+            CustomWireGuardConfig()
+        }
+    }
+
     private fun parseUsageHistory(rawJson: String?): Map<Long, DailyUsageStats> {
         if (rawJson.isNullOrBlank()) return emptyMap()
         return try {
@@ -352,6 +488,51 @@ class RulesRepository private constructor(private val context: Context) {
             return instance ?: synchronized(this) {
                 instance ?: RulesRepository(context.applicationContext).also { instance = it }
             }
+        }
+
+        fun parseWireGuardConfText(confText: String): CustomWireGuardConfig {
+            var priv = ""
+            var peer = ""
+            var psk = ""
+            var ep = ""
+            var ip = "10.0.0.2"
+            var dns = "1.1.1.1"
+            var mtu = 1280
+            for (rawLine in confText.lines()) {
+                val line = rawLine.substringBefore("#").trim()
+                val idx = line.indexOf('=')
+                if (idx <= 0) continue
+                val key = line.substring(0, idx).trim().lowercase()
+                val value = line.substring(idx + 1).trim()
+                when (key) {
+                    "privatekey" -> priv = value
+                    "publickey" -> peer = value
+                    "presharedkey" -> psk = value
+                    "endpoint" -> ep = value
+                    "address" -> {
+                        val firstV4 = value.split(",")
+                            .map { it.trim() }
+                            .firstOrNull { !it.contains(":") }
+                        if (!firstV4.isNullOrBlank()) ip = firstV4.substringBefore("/")
+                    }
+                    "dns" -> {
+                        val firstDns = value.split(",")
+                            .map { it.trim() }
+                            .firstOrNull { !it.contains(":") }
+                        if (!firstDns.isNullOrBlank()) dns = firstDns
+                    }
+                    "mtu" -> mtu = value.toIntOrNull()?.coerceIn(1200, 1420) ?: 1280
+                }
+            }
+            return CustomWireGuardConfig(
+                privateKeyBase64 = priv,
+                peerPublicKeyBase64 = peer,
+                presharedKeyBase64 = psk,
+                endpoint = ep,
+                localIpv4 = ip,
+                dnsServer = dns,
+                mtu = mtu
+            )
         }
     }
 }

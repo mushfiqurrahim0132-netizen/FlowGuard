@@ -51,6 +51,7 @@ class PacketRouter(
         private const val MTU = 1500
         private const val READ_BUFFER_SIZE = 32768
         private const val MAX_TCP_PAYLOAD = 1400
+        private const val MAX_TCP_READ_BURST = 8
         private const val STATS_INTERVAL_MS = 500L
         private const val SESSION_IDLE_TIMEOUT_MS = 60_000L
         private const val CLOSING_TIMEOUT_MS = 4_000L
@@ -62,6 +63,8 @@ class PacketRouter(
         private const val TCP_RST = 0x04
         private const val TCP_PSH = 0x08
         private const val TCP_ACK = 0x10
+
+        val TUN_LOCAL_IPV4_BYTES = byteArrayOf(10, 0, 0, 2)
     }
 
     private class TokenBucket {
@@ -73,14 +76,15 @@ class PacketRouter(
 
         @Synchronized
         fun updateLimitKbps(kbps: Int) {
-            val newBps = if (kbps <= 0) 0L else (kbps.toLong() * 1000L) / 8L
+            // Binary scaling matches UI: 8192 Kbps = 1024 KB/s = 1 MB/s = 1,048,576 B/s
+            val newBps = if (kbps <= 0) 0L else (kbps.toLong() * 1024L) / 8L
             if (newBps == bytesPerSec) return
             bytesPerSec = newBps
             if (newBps == 0L) {
                 tokens = 0.0
                 maxBurst = 0.0
             } else {
-                maxBurst = max(MTU.toDouble(), newBps * 0.10)
+                maxBurst = max(MTU.toDouble() * 4.0, newBps * 0.15)
                 tokens = min(tokens, maxBurst)
                 if (tokens <= 0.0) {
                     tokens = maxBurst
@@ -139,7 +143,7 @@ class PacketRouter(
         }
 
         @Synchronized
-        fun computeUploadWaitNanos(bytes: Int): Long {
+        fun computeWaitNanosAndConsume(bytes: Int): Long {
             val bps = bytesPerSec
             if (bps <= 0L || bytes <= 0) return 0L
             val nowNs = SystemClock.elapsedRealtimeNanos()
@@ -162,6 +166,13 @@ class PacketRouter(
         val srcPort: Int,
         val dstIpInt: Int,
         val dstPort: Int
+    )
+
+    private data class FlowTagKey(
+        val protocol: Int,
+        val remoteIpInt: Int,
+        val remotePort: Int,
+        val localPort: Int
     )
 
     private enum class TcpState {
@@ -199,6 +210,8 @@ class PacketRouter(
             val uid: Int,
             val packageName: String?
         ) : PendingCommand()
+
+        object CloseDirectSessions : PendingCommand()
     }
 
     private class TcpSession(
@@ -246,11 +259,21 @@ class PacketRouter(
     private val appUlBuckets = ConcurrentHashMap<String, TokenBucket>()
 
     @Volatile
+    private var shaperActive: Boolean = true
+    @Volatile
     private var activeNetworkType: NetworkType = NetworkType.NONE
     @Volatile
     private var globalLimits: GlobalLimits = GlobalLimits()
     @Volatile
     private var appRules: Map<String, AppRule> = emptyMap()
+
+    // Independent WireGuard / 1.1.1.1 WARP Tunnel
+    @Volatile
+    private var wireGuardTunnel: WireGuardTunnel? = null
+    @Volatile
+    private var encryptionDesired: Boolean = false
+    private val wgLock = Any()
+    private val wgFlowPackageMap = ConcurrentHashMap<FlowTagKey, String>()
 
     private val uidPackageCache = ConcurrentHashMap<Int, String>()
     private val tupleUidCache = ConcurrentHashMap<SessionKey, Int>()
@@ -267,12 +290,49 @@ class PacketRouter(
     private val tunReadArray = ByteArray(READ_BUFFER_SIZE)
     private val selectorReadBuffer = ByteBuffer.allocate(MTU)
     private val txPacketArray = ByteArray(MTU + 64)
-    private val txPacketBuffer = ByteBuffer.wrap(txPacketArray)
 
     @Volatile
     private var selector: Selector? = null
     private var readerThread: Thread? = null
     private var selectorThread: Thread? = null
+
+    fun setShaperActive(active: Boolean) {
+        shaperActive = active
+        selector?.wakeup()
+    }
+
+    fun enableWireGuard(
+        params: WireGuardParams,
+        onStateChanged: (connected: Boolean, endpointLabel: String, detail: String) -> Unit
+    ) {
+        synchronized(wgLock) {
+            wireGuardTunnel?.stop()
+            wireGuardTunnel = null
+            encryptionDesired = true
+            commandQueue.add(PendingCommand.CloseDirectSessions)
+            selector?.wakeup()
+
+            val tunnel = WireGuardTunnel(
+                params = params,
+                tunLocalIpBytes = TUN_LOCAL_IPV4_BYTES,
+                protectDatagram = protectDatagram,
+                onStateChanged = onStateChanged,
+                onDecryptedPacket = { pkt, len -> handleDecryptedWireGuardPacket(pkt, len) }
+            )
+            wireGuardTunnel = tunnel
+            tunnel.start()
+        }
+    }
+
+    fun disableWireGuard() {
+        synchronized(wgLock) {
+            encryptionDesired = false
+            wireGuardTunnel?.stop()
+            wireGuardTunnel = null
+            wgFlowPackageMap.clear()
+        }
+        selector?.wakeup()
+    }
 
     fun updateRules(
         networkType: NetworkType,
@@ -319,39 +379,28 @@ class PacketRouter(
         selectorThread = Thread({
             runSelectorLoop(openedSelector)
         }, "FlowGuard-Selector").apply {
-            priority = Thread.NORM_PRIORITY
+            priority = Thread.MAX_PRIORITY
             start()
         }
 
         readerThread = Thread({
             runTunReaderLoop()
         }, "FlowGuard-TunReader").apply {
-            priority = Thread.NORM_PRIORITY
+            priority = Thread.MAX_PRIORITY
             start()
         }
     }
 
     fun stop() {
         if (!running.compareAndSet(true, false)) return
+        disableWireGuard()
         selector?.wakeup()
-        try {
-            tunInput.close()
-        } catch (_: Exception) {
-        }
-        try {
-            tunOutput.close()
-        } catch (_: Exception) {
-        }
+        try { tunInput.close() } catch (_: Exception) {}
+        try { tunOutput.close() } catch (_: Exception) {}
         readerThread?.interrupt()
         selectorThread?.interrupt()
-        try {
-            readerThread?.join(500)
-        } catch (_: Exception) {
-        }
-        try {
-            selectorThread?.join(500)
-        } catch (_: Exception) {
-        }
+        try { readerThread?.join(500) } catch (_: Exception) {}
+        try { selectorThread?.join(500) } catch (_: Exception) {}
         readerThread = null
         selectorThread = null
     }
@@ -379,7 +428,7 @@ class PacketRouter(
     }
 
     private fun isRuleBlockedOnCurrentNetwork(rule: AppRule?): Boolean {
-        if (rule == null) return false
+        if (!shaperActive || rule == null) return false
         if (rule.isBlocked) return true
         return when (activeNetworkType) {
             NetworkType.WIFI -> rule.blockWifi
@@ -396,27 +445,29 @@ class PacketRouter(
         if (totalLen < ihl || totalLen > length) return
 
         val protocol = pkt[9].toInt() and 0xFF
-        if (protocol != PROTOCOL_TCP && protocol != PROTOCOL_UDP) {
-            return
-        }
-
-        if (totalLen < ihl + 8) return
-
         val srcIpInt = readInt32(pkt, 12)
         val dstIpInt = readInt32(pkt, 16)
-        val srcPort = ((pkt[ihl].toInt() and 0xFF) shl 8) or (pkt[ihl + 1].toInt() and 0xFF)
-        val dstPort = ((pkt[ihl + 2].toInt() and 0xFF) shl 8) or (pkt[ihl + 3].toInt() and 0xFF)
-
-        val key = SessionKey(protocol, srcIpInt, srcPort, dstIpInt, dstPort)
         val srcIp = byteArrayOf(pkt[12], pkt[13], pkt[14], pkt[15])
         val dstIp = byteArrayOf(pkt[16], pkt[17], pkt[18], pkt[19])
 
-        val uid = resolveUid(protocol, srcIp, srcPort, dstIp, dstPort, key)
-        val pkgName = if (uid >= 0) resolvePackageName(uid) else null
-        val rule = if (pkgName != null) appRules[pkgName] else null
+        var srcPort = 0
+        var dstPort = 0
+        var uid = -1
+        var pkgName: String? = null
+        var rule: AppRule? = null
 
+        if ((protocol == PROTOCOL_TCP || protocol == PROTOCOL_UDP) && totalLen >= ihl + 8) {
+            srcPort = ((pkt[ihl].toInt() and 0xFF) shl 8) or (pkt[ihl + 1].toInt() and 0xFF)
+            dstPort = ((pkt[ihl + 2].toInt() and 0xFF) shl 8) or (pkt[ihl + 3].toInt() and 0xFF)
+            val key = SessionKey(protocol, srcIpInt, srcPort, dstIpInt, dstPort)
+            uid = resolveUid(protocol, srcIp, srcPort, dstIp, dstPort, key)
+            pkgName = if (uid >= 0) resolvePackageName(uid) else null
+            rule = if (pkgName != null) appRules[pkgName] else null
+        }
+
+        // Per-app firewall enforcement (only when Traffic Shaper is active)
         if (isRuleBlockedOnCurrentNetwork(rule)) {
-            if (protocol == PROTOCOL_TCP) {
+            if (protocol == PROTOCOL_TCP && totalLen >= ihl + 20) {
                 val tcpHeaderLen = ((pkt[ihl + 12].toInt() ushr 4) and 0x0F) * 4
                 val flags = pkt[ihl + 13].toInt() and 0x3F
                 if ((flags and TCP_RST) == 0) {
@@ -437,6 +488,30 @@ class PacketRouter(
             }
             return
         }
+
+        // Branch A: Independent 1.1.1.1 WARP / WireGuard Encrypted L3 Tunnel
+        if (encryptionDesired) {
+            val wg = wireGuardTunnel
+            if (wg != null && wg.isHandshakeEstablished) {
+                if (pkgName != null && (protocol == PROTOCOL_TCP || protocol == PROTOCOL_UDP)) {
+                    if (wgFlowPackageMap.size > 8192) wgFlowPackageMap.clear()
+                    wgFlowPackageMap[FlowTagKey(protocol, dstIpInt, dstPort, srcPort)] = pkgName
+                }
+                val payloadLen = computeTransportPayloadLength(pkt, ihl, totalLen, protocol)
+                if (payloadLen > 0) {
+                    paceUpload(payloadLen, rule)
+                    totalTxBytes.addAndGet(payloadLen.toLong())
+                }
+                wg.sendIpv4Packet(pkt, totalLen)
+            }
+            // While encryption is enabled and handshake is finishing, drop unencrypted packets to prevent ISP leaks
+            return
+        }
+
+        // Branch B: Direct ISP NIO Path (zero VPN encryption overhead)
+        if (protocol != PROTOCOL_TCP && protocol != PROTOCOL_UDP) return
+        if (totalLen < ihl + 8) return
+        val key = SessionKey(protocol, srcIpInt, srcPort, dstIpInt, dstPort)
 
         if (protocol == PROTOCOL_TCP) {
             if (totalLen < ihl + 20) return
@@ -508,26 +583,103 @@ class PacketRouter(
         }
     }
 
+    /**
+     * Inbound decrypted IPv4 packet arriving from 1.1.1.1 WARP / WireGuard.
+     * Applies per-app blocking & Per-App Override download shaping seamlessly if Traffic Shaper is ON.
+     */
+    private fun handleDecryptedWireGuardPacket(pkt: ByteArray, length: Int) {
+        val ihl = (pkt[0].toInt() and 0x0F) * 4
+        if (ihl < 20 || length < ihl) return
+        val protocol = pkt[9].toInt() and 0xFF
+
+        var rule: AppRule? = null
+        if ((protocol == PROTOCOL_TCP || protocol == PROTOCOL_UDP) && length >= ihl + 8) {
+            val remoteIpInt = readInt32(pkt, 12)
+            val remotePort = ((pkt[ihl].toInt() and 0xFF) shl 8) or (pkt[ihl + 1].toInt() and 0xFF)
+            val localPort = ((pkt[ihl + 2].toInt() and 0xFF) shl 8) or (pkt[ihl + 3].toInt() and 0xFF)
+            val pkg = wgFlowPackageMap[FlowTagKey(protocol, remoteIpInt, remotePort, localPort)]
+            if (pkg != null) {
+                rule = appRules[pkg]
+            }
+        }
+
+        if (isRuleBlockedOnCurrentNetwork(rule)) return
+
+        val payloadLen = computeTransportPayloadLength(pkt, ihl, length, protocol)
+        if (payloadLen > 0) {
+            paceDownloadForWireGuard(payloadLen, rule)
+            totalRxBytes.addAndGet(payloadLen.toLong())
+        }
+
+        synchronized(tunWriteLock) {
+            writePacketToTun(pkt, length)
+        }
+    }
+
+    private fun computeTransportPayloadLength(pkt: ByteArray, ihl: Int, totalLen: Int, protocol: Int): Int {
+        return when (protocol) {
+            PROTOCOL_TCP -> {
+                if (totalLen < ihl + 20) 0
+                else {
+                    val tcpHeaderLen = ((pkt[ihl + 12].toInt() ushr 4) and 0x0F) * 4
+                    (totalLen - ihl - tcpHeaderLen).coerceAtLeast(0)
+                }
+            }
+            PROTOCOL_UDP -> (totalLen - ihl - 8).coerceAtLeast(0)
+            else -> (totalLen - ihl).coerceAtLeast(0)
+        }
+    }
+
+    /**
+     * Per-App Limit Priority (Override Fix) for Upload:
+     * When a specific app has its own uploadLimitKbps > 0, it completely bypasses globalUlBucket
+     * so a higher custom cap (e.g. 8 MB/s) is NOT capped by a lower global cap (e.g. 3 MB/s).
+     */
     private fun paceUpload(bytes: Int, rule: AppRule?) {
-        if (bytes <= 0) return
+        if (!shaperActive || bytes <= 0) return
         if (rule?.isExempt == true) return
 
-        val globalWaitNs = globalUlBucket.computeUploadWaitNanos(bytes)
-        val appBucket = if (rule != null && rule.uploadLimitKbps > 0) {
-            appUlBuckets[rule.packageName]
+        val waitNs = if (rule != null && rule.uploadLimitKbps > 0) {
+            val appBucket = appUlBuckets.computeIfAbsent(rule.packageName) {
+                TokenBucket().apply { updateLimitKbps(rule.uploadLimitKbps) }
+            }
+            appBucket.computeWaitNanosAndConsume(bytes)
         } else {
-            null
+            globalUlBucket.computeWaitNanosAndConsume(bytes)
         }
-        val appWaitNs = appBucket?.computeUploadWaitNanos(bytes) ?: 0L
-        val waitNs = max(globalWaitNs, appWaitNs)
 
         if (waitNs > 0L) {
-            val ms = waitNs / 1_000_000L
-            val nanos = (waitNs % 1_000_000L).toInt()
-            try {
-                Thread.sleep(ms, nanos)
-            } catch (_: InterruptedException) {
+            sleepNanos(waitNs)
+        }
+    }
+
+    /**
+     * Per-App Limit Priority (Override Fix) for WireGuard Download:
+     */
+    private fun paceDownloadForWireGuard(bytes: Int, rule: AppRule?) {
+        if (!shaperActive || bytes <= 0) return
+        if (rule?.isExempt == true) return
+
+        val waitNs = if (rule != null && rule.downloadLimitKbps > 0) {
+            val appBucket = appDlBuckets.computeIfAbsent(rule.packageName) {
+                TokenBucket().apply { updateLimitKbps(rule.downloadLimitKbps) }
             }
+            appBucket.computeWaitNanosAndConsume(bytes)
+        } else {
+            globalDlBucket.computeWaitNanosAndConsume(bytes)
+        }
+
+        if (waitNs > 0L) {
+            sleepNanos(waitNs)
+        }
+    }
+
+    private fun sleepNanos(waitNs: Long) {
+        val ms = waitNs / 1_000_000L
+        val nanos = (waitNs % 1_000_000L).toInt()
+        try {
+            Thread.sleep(ms, nanos)
+        } catch (_: InterruptedException) {
         }
     }
 
@@ -539,10 +691,9 @@ class PacketRouter(
         while (running.get()) {
             drainCommands(sel)
 
-            val nowMs = SystemClock.elapsedRealtime()
             val nowNs = SystemClock.elapsedRealtimeNanos()
-
             var nextWakeMs = STATS_INTERVAL_MS
+
             for (session in tcpSessions.values) {
                 if (session.pausedUntilNs > 0L) {
                     if (nowNs >= session.pausedUntilNs) {
@@ -622,10 +773,7 @@ class PacketRouter(
         }
 
         closeAllSessions()
-        try {
-            sel.close()
-        } catch (_: Exception) {
-        }
+        try { sel.close() } catch (_: Exception) {}
     }
 
     private fun drainCommands(sel: Selector) {
@@ -635,29 +783,27 @@ class PacketRouter(
                 is PendingCommand.OpenTcp -> processOpenTcp(sel, cmd)
                 is PendingCommand.TcpUpstreamWrite -> processTcpUpstreamWrite(cmd)
                 is PendingCommand.SendUdp -> processSendUdp(sel, cmd)
+                PendingCommand.CloseDirectSessions -> closeAllSessions()
             }
         }
     }
 
     private fun processOpenTcp(sel: Selector, cmd: PendingCommand.OpenTcp) {
-        tcpSessions.remove(cmd.key)?.let { existing ->
-            closeTcpSession(existing)
-        }
+        tcpSessions.remove(cmd.key)?.let { closeTcpSession(it) }
 
         val channel = try {
             SocketChannel.open().apply {
                 configureBlocking(false)
                 socket().tcpNoDelay = true
+                socket().receiveBufferSize = 256 * 1024
+                socket().sendBufferSize = 256 * 1024
             }
         } catch (_: Exception) {
             return
         }
 
         if (!protectSocket(channel.socket())) {
-            try {
-                channel.close()
-            } catch (_: Exception) {
-            }
+            try { channel.close() } catch (_: Exception) {}
             return
         }
 
@@ -732,26 +878,16 @@ class PacketRouter(
                 session.theirNextSeq = (session.theirNextSeq + cmd.payload.size.toLong()) and 0xFFFFFFFFL
                 session.pendingWrites.addLast(ByteBuffer.wrap(cmd.payload))
                 flushTcpPendingWrites(session)
-                sendTcpControlPacket(
-                    srcIp = session.dstIp,
-                    dstIp = session.srcIp,
-                    srcPort = session.key.dstPort,
-                    dstPort = session.key.srcPort,
-                    seq = session.ourSeq,
-                    ack = session.theirNextSeq,
-                    flags = TCP_ACK
-                )
-            } else {
-                sendTcpControlPacket(
-                    srcIp = session.dstIp,
-                    dstIp = session.srcIp,
-                    srcPort = session.key.dstPort,
-                    dstPort = session.key.srcPort,
-                    seq = session.ourSeq,
-                    ack = session.theirNextSeq,
-                    flags = TCP_ACK
-                )
             }
+            sendTcpControlPacket(
+                srcIp = session.dstIp,
+                dstIp = session.srcIp,
+                srcPort = session.key.dstPort,
+                dstPort = session.key.srcPort,
+                seq = session.ourSeq,
+                ack = session.theirNextSeq,
+                flags = TCP_ACK
+            )
         }
 
         if (cmd.hasFin && !session.localFinReceived) {
@@ -767,10 +903,7 @@ class PacketRouter(
                 flags = TCP_ACK
             )
             if (session.pendingWrites.isEmpty()) {
-                try {
-                    session.channel.shutdownOutput()
-                } catch (_: Exception) {
-                }
+                try { session.channel.shutdownOutput() } catch (_: Exception) {}
             }
             if (!session.remoteFinSent) {
                 session.remoteFinSent = true
@@ -794,17 +927,12 @@ class PacketRouter(
         var session = udpSessions[cmd.key]
         if (session == null) {
             val channel = try {
-                DatagramChannel.open().apply {
-                    configureBlocking(false)
-                }
+                DatagramChannel.open().apply { configureBlocking(false) }
             } catch (_: Exception) {
                 return
             }
             if (!protectDatagram(channel.socket())) {
-                try {
-                    channel.close()
-                } catch (_: Exception) {
-                }
+                try { channel.close() } catch (_: Exception) {}
                 return
             }
             try {
@@ -823,10 +951,7 @@ class PacketRouter(
                 udpSessions[cmd.key] = newSession
                 session = newSession
             } catch (_: Exception) {
-                try {
-                    channel.close()
-                } catch (_: Exception) {
-                }
+                try { channel.close() } catch (_: Exception) {}
                 return
             }
         }
@@ -878,7 +1003,6 @@ class PacketRouter(
         if (key.isWritable) {
             flushTcpPendingWrites(session)
         }
-
         if (key.isReadable) {
             readFromTcpUpstream(key, session)
         }
@@ -927,38 +1051,25 @@ class PacketRouter(
             return
         }
 
-        val nowNs = SystemClock.elapsedRealtimeNanos()
-        val allowedBytes = computeAllowedDownloadBytes(nowNs, rule)
-        if (allowedBytes <= 0) {
-            val waitNs = computeDownloadWaitNanos(nowNs, rule, 512)
-            session.pausedUntilNs = nowNs + waitNs
-            key.interestOps(key.interestOps() and SelectionKey.OP_READ.inv())
-            return
-        }
+        // Read multiple segments per selector wake for high-speed throughput (up to 20+ MB/s)
+        for (burst in 0 until MAX_TCP_READ_BURST) {
+            val nowNs = SystemClock.elapsedRealtimeNanos()
+            val allowedBytes = computeAllowedDownloadBytes(nowNs, rule)
+            if (allowedBytes <= 0) {
+                val waitNs = computeDownloadWaitNanos(nowNs, rule, 512)
+                session.pausedUntilNs = nowNs + waitNs
+                key.interestOps(key.interestOps() and SelectionKey.OP_READ.inv())
+                return
+            }
 
-        selectorReadBuffer.clear()
-        selectorReadBuffer.limit(allowedBytes)
+            selectorReadBuffer.clear()
+            selectorReadBuffer.limit(allowedBytes)
 
-        val bytesRead = try {
-            session.channel.read(selectorReadBuffer)
-        } catch (_: Exception) {
-            tcpSessions.remove(session.key)
-            closeTcpSession(session)
-            sendTcpControlPacket(
-                srcIp = session.dstIp,
-                dstIp = session.srcIp,
-                srcPort = session.key.dstPort,
-                dstPort = session.key.srcPort,
-                seq = session.ourSeq,
-                ack = session.theirNextSeq,
-                flags = TCP_RST or TCP_ACK
-            )
-            return
-        }
-
-        if (bytesRead == -1) {
-            if (!session.remoteFinSent) {
-                session.remoteFinSent = true
+            val bytesRead = try {
+                session.channel.read(selectorReadBuffer)
+            } catch (_: Exception) {
+                tcpSessions.remove(session.key)
+                closeTcpSession(session)
                 sendTcpControlPacket(
                     srcIp = session.dstIp,
                     dstIp = session.srcIp,
@@ -966,16 +1077,32 @@ class PacketRouter(
                     dstPort = session.key.srcPort,
                     seq = session.ourSeq,
                     ack = session.theirNextSeq,
-                    flags = TCP_FIN or TCP_ACK
+                    flags = TCP_RST or TCP_ACK
                 )
-                session.ourSeq = (session.ourSeq + 1L) and 0xFFFFFFFFL
+                return
             }
-            session.state = TcpState.CLOSING
-            key.interestOps(key.interestOps() and SelectionKey.OP_READ.inv())
-            return
-        }
 
-        if (bytesRead > 0) {
+            if (bytesRead == -1) {
+                if (!session.remoteFinSent) {
+                    session.remoteFinSent = true
+                    sendTcpControlPacket(
+                        srcIp = session.dstIp,
+                        dstIp = session.srcIp,
+                        srcPort = session.key.dstPort,
+                        dstPort = session.key.srcPort,
+                        seq = session.ourSeq,
+                        ack = session.theirNextSeq,
+                        flags = TCP_FIN or TCP_ACK
+                    )
+                    session.ourSeq = (session.ourSeq + 1L) and 0xFFFFFFFFL
+                }
+                session.state = TcpState.CLOSING
+                key.interestOps(key.interestOps() and SelectionKey.OP_READ.inv())
+                return
+            }
+
+            if (bytesRead == 0) break
+
             consumeDownloadTokens(bytesRead, nowNs, rule)
             totalRxBytes.addAndGet(bytesRead.toLong())
             session.lastActiveMs = SystemClock.elapsedRealtime()
@@ -992,6 +1119,8 @@ class PacketRouter(
                 payloadLen = bytesRead
             )
             session.ourSeq = (session.ourSeq + bytesRead.toLong()) and 0xFFFFFFFFL
+
+            if (bytesRead < allowedBytes) break
         }
     }
 
@@ -1042,36 +1171,41 @@ class PacketRouter(
         }
     }
 
+    /**
+     * Per-App Limit Priority (Override Fix) for Download:
+     * If a specific app has downloadLimitKbps > 0, it uses ONLY its own TokenBucket
+     * and completely bypasses globalDlBucket (so an 8 MB/s app limit overrides a 3 MB/s global limit).
+     */
     private fun computeAllowedDownloadBytes(nowNs: Long, rule: AppRule?): Int {
-        if (rule?.isExempt == true) return MAX_TCP_PAYLOAD
-        val globalAllowed = globalDlBucket.availableBytesForRead(nowNs, MAX_TCP_PAYLOAD)
-        if (globalAllowed <= 0) return 0
-        val appBucket = if (rule != null && rule.downloadLimitKbps > 0) {
-            appDlBuckets[rule.packageName]
+        if (!shaperActive || rule?.isExempt == true) return MAX_TCP_PAYLOAD
+        return if (rule != null && rule.downloadLimitKbps > 0) {
+            val appBucket = appDlBuckets.computeIfAbsent(rule.packageName) {
+                TokenBucket().apply { updateLimitKbps(rule.downloadLimitKbps) }
+            }
+            appBucket.availableBytesForRead(nowNs, MAX_TCP_PAYLOAD)
         } else {
-            null
+            globalDlBucket.availableBytesForRead(nowNs, MAX_TCP_PAYLOAD)
         }
-        val appAllowed = appBucket?.availableBytesForRead(nowNs, MAX_TCP_PAYLOAD) ?: MAX_TCP_PAYLOAD
-        return min(globalAllowed, appAllowed)
     }
 
     private fun computeDownloadWaitNanos(nowNs: Long, rule: AppRule?, neededBytes: Int): Long {
-        if (rule?.isExempt == true) return 0L
-        val globalWait = globalDlBucket.nanosUntilAvailable(nowNs, neededBytes)
-        val appBucket = if (rule != null && rule.downloadLimitKbps > 0) {
-            appDlBuckets[rule.packageName]
+        if (!shaperActive || rule?.isExempt == true) return 0L
+        return if (rule != null && rule.downloadLimitKbps > 0) {
+            val appBucket = appDlBuckets.computeIfAbsent(rule.packageName) {
+                TokenBucket().apply { updateLimitKbps(rule.downloadLimitKbps) }
+            }
+            appBucket.nanosUntilAvailable(nowNs, neededBytes)
         } else {
-            null
+            globalDlBucket.nanosUntilAvailable(nowNs, neededBytes)
         }
-        val appWait = appBucket?.nanosUntilAvailable(nowNs, neededBytes) ?: 0L
-        return max(globalWait, appWait)
     }
 
     private fun consumeDownloadTokens(bytes: Int, nowNs: Long, rule: AppRule?) {
-        if (rule?.isExempt == true) return
-        globalDlBucket.consume(bytes, nowNs)
+        if (!shaperActive || rule?.isExempt == true) return
         if (rule != null && rule.downloadLimitKbps > 0) {
             appDlBuckets[rule.packageName]?.consume(bytes, nowNs)
+        } else {
+            globalDlBucket.consume(bytes, nowNs)
         }
     }
 
@@ -1099,35 +1233,19 @@ class PacketRouter(
 
     private fun closeTcpSession(session: TcpSession) {
         session.state = TcpState.CLOSED
-        try {
-            session.selKey?.cancel()
-        } catch (_: Exception) {
-        }
-        try {
-            session.channel.close()
-        } catch (_: Exception) {
-        }
+        try { session.selKey?.cancel() } catch (_: Exception) {}
+        try { session.channel.close() } catch (_: Exception) {}
     }
 
     private fun closeUdpSession(session: UdpSession) {
-        try {
-            session.selKey?.cancel()
-        } catch (_: Exception) {
-        }
-        try {
-            session.channel.close()
-        } catch (_: Exception) {
-        }
+        try { session.selKey?.cancel() } catch (_: Exception) {}
+        try { session.channel.close() } catch (_: Exception) {}
     }
 
     private fun closeAllSessions() {
-        for (session in tcpSessions.values) {
-            closeTcpSession(session)
-        }
+        for (session in tcpSessions.values) closeTcpSession(session)
         tcpSessions.clear()
-        for (session in udpSessions.values) {
-            closeUdpSession(session)
-        }
+        for (session in udpSessions.values) closeUdpSession(session)
         udpSessions.clear()
     }
 
@@ -1172,7 +1290,6 @@ class PacketRouter(
                 transportLength = tcpHeaderLen
             )
             writeUInt16(txPacketArray, off + 16, tcpChecksum)
-
             writePacketToTun(txPacketArray, totalLen)
         }
     }
@@ -1214,7 +1331,6 @@ class PacketRouter(
                 transportLength = tcpHeaderLen + payloadLen
             )
             writeUInt16(txPacketArray, off + 16, tcpChecksum)
-
             writePacketToTun(txPacketArray, totalLen)
         }
     }
@@ -1250,7 +1366,6 @@ class PacketRouter(
             )
             if (udpChecksum == 0) udpChecksum = 0xFFFF
             writeUInt16(txPacketArray, off + 6, udpChecksum)
-
             writePacketToTun(txPacketArray, totalLen)
         }
     }
@@ -1281,9 +1396,7 @@ class PacketRouter(
         pkt[11] = 0
         System.arraycopy(srcIp, 0, pkt, 12, 4)
         System.arraycopy(dstIp, 0, pkt, 16, 4)
-
-        val checksum = computeChecksum(pkt, 0, 20)
-        writeUInt16(pkt, 10, checksum)
+        writeUInt16(pkt, 10, computeChecksum(pkt, 0, 20))
     }
 
     private fun computeChecksum(data: ByteArray, offset: Int, length: Int): Int {
@@ -1291,16 +1404,11 @@ class PacketRouter(
         var i = offset
         val end = offset + length
         while (i + 1 < end) {
-            val word = ((data[i].toInt() and 0xFF) shl 8) or (data[i + 1].toInt() and 0xFF)
-            sum += word
+            sum += ((data[i].toInt() and 0xFF) shl 8) or (data[i + 1].toInt() and 0xFF)
             i += 2
         }
-        if (i < end) {
-            sum += (data[i].toInt() and 0xFF) shl 8
-        }
-        while ((sum ushr 16) != 0L) {
-            sum = (sum and 0xFFFFL) + (sum ushr 16)
-        }
+        if (i < end) sum += (data[i].toInt() and 0xFF) shl 8
+        while ((sum ushr 16) != 0L) sum = (sum and 0xFFFFL) + (sum ushr 16)
         return sum.inv().toInt() and 0xFFFF
     }
 
@@ -1323,16 +1431,11 @@ class PacketRouter(
         var i = transportOffset
         val end = transportOffset + transportLength
         while (i + 1 < end) {
-            val word = ((pkt[i].toInt() and 0xFF) shl 8) or (pkt[i + 1].toInt() and 0xFF)
-            sum += word
+            sum += ((pkt[i].toInt() and 0xFF) shl 8) or (pkt[i + 1].toInt() and 0xFF)
             i += 2
         }
-        if (i < end) {
-            sum += (pkt[i].toInt() and 0xFF) shl 8
-        }
-        while ((sum ushr 16) != 0L) {
-            sum = (sum and 0xFFFFL) + (sum ushr 16)
-        }
+        if (i < end) sum += (pkt[i].toInt() and 0xFF) shl 8
+        while ((sum ushr 16) != 0L) sum = (sum and 0xFFFFL) + (sum ushr 16)
         return sum.inv().toInt() and 0xFFFF
     }
 
@@ -1360,9 +1463,7 @@ class PacketRouter(
             -1
         }
         if (uid >= 0) {
-            if (tupleUidCache.size > 4096) {
-                tupleUidCache.clear()
-            }
+            if (tupleUidCache.size > 4096) tupleUidCache.clear()
             tupleUidCache[key] = uid
         }
         return uid
@@ -1376,9 +1477,7 @@ class PacketRouter(
             null
         }
         if (pkg != null) {
-            if (uidPackageCache.size > 1024) {
-                uidPackageCache.clear()
-            }
+            if (uidPackageCache.size > 1024) uidPackageCache.clear()
             uidPackageCache[uid] = pkg
         }
         return pkg

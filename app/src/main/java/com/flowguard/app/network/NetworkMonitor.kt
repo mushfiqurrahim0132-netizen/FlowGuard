@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import com.flowguard.app.data.EncryptionMode
 import com.flowguard.app.data.NetworkType
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -12,13 +13,30 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
+enum class EncryptionState {
+    OFF,
+    REGISTERING,
+    HANDSHAKING,
+    CONNECTED,
+    ERROR
+}
+
+data class EncryptionStatus(
+    val state: EncryptionState = EncryptionState.OFF,
+    val mode: EncryptionMode = EncryptionMode.WARP_AUTO,
+    val endpointLabel: String = "",
+    val detailMessage: String = "",
+    val handshakeAgeSec: Long = -1L
+)
+
 data class SpeedStats(
     val downloadBytesPerSec: Long = 0L,
     val uploadBytesPerSec: Long = 0L,
     val totalSessionRxBytes: Long = 0L,
     val totalSessionTxBytes: Long = 0L,
     val droppedIpv6Packets: Long = 0L,
-    val isVpnRunning: Boolean = false
+    val isServiceRunning: Boolean = false,
+    val isShaperActive: Boolean = false
 )
 
 class NetworkMonitor private constructor(context: Context) {
@@ -34,6 +52,9 @@ class NetworkMonitor private constructor(context: Context) {
 
     private val _speedStats = MutableStateFlow(SpeedStats())
     val speedStats: StateFlow<SpeedStats> = _speedStats.asStateFlow()
+
+    private val _encryptionStatus = MutableStateFlow(EncryptionStatus())
+    val encryptionStatus: StateFlow<EncryptionStatus> = _encryptionStatus.asStateFlow()
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -88,7 +109,8 @@ class NetworkMonitor private constructor(context: Context) {
         totalSessionRxBytes: Long,
         totalSessionTxBytes: Long,
         droppedIpv6Packets: Long,
-        isVpnRunning: Boolean
+        isServiceRunning: Boolean,
+        isShaperActive: Boolean
     ) {
         _speedStats.value = SpeedStats(
             downloadBytesPerSec = downloadBytesPerSec.coerceAtLeast(0L),
@@ -96,12 +118,18 @@ class NetworkMonitor private constructor(context: Context) {
             totalSessionRxBytes = totalSessionRxBytes.coerceAtLeast(0L),
             totalSessionTxBytes = totalSessionTxBytes.coerceAtLeast(0L),
             droppedIpv6Packets = droppedIpv6Packets.coerceAtLeast(0L),
-            isVpnRunning = isVpnRunning
+            isServiceRunning = isServiceRunning,
+            isShaperActive = isShaperActive
         )
     }
 
-    fun setVpnStopped() {
-        _speedStats.value = SpeedStats(isVpnRunning = false)
+    fun updateEncryptionStatus(status: EncryptionStatus) {
+        _encryptionStatus.value = status
+    }
+
+    fun setServiceStopped() {
+        _speedStats.value = SpeedStats(isServiceRunning = false, isShaperActive = false)
+        _encryptionStatus.value = EncryptionStatus(state = EncryptionState.OFF)
     }
 
     @Suppress("DEPRECATION")
