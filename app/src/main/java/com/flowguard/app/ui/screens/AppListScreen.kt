@@ -1,0 +1,510 @@
+package com.flowguard.app.ui.screens
+
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.graphics.drawable.toBitmap
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.flowguard.app.data.AppRule
+import com.flowguard.app.data.FlowGuardConfig
+import com.flowguard.app.data.RulesRepository
+import com.flowguard.app.ui.components.GlassTickSlider
+import com.flowguard.app.ui.components.GlassToggleSwitch
+import com.flowguard.app.ui.components.SmokedGlassCard
+import com.flowguard.app.ui.components.formatKbpsLabel
+import com.flowguard.app.ui.theme.FlowGuardColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+private data class InstalledAppItem(
+    val packageName: String,
+    val appName: String
+)
+
+@Composable
+fun AppListScreen(
+    rulesRepository: RulesRepository,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val packageManager = remember(context) { context.packageManager }
+    val config by rulesRepository.configFlow.collectAsStateWithLifecycle(initialValue = FlowGuardConfig())
+    val scope = rememberCoroutineScope()
+
+    var installedApps by remember { mutableStateOf<List<InstalledAppItem>>(emptyList()) }
+    var isLoading by remember { mutableStateOf(true) }
+    var searchQuery by remember { mutableStateOf("") }
+    var expandedPkg by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(packageManager) {
+        installedApps = withContext(Dispatchers.IO) {
+            loadUserApps(packageManager, context.packageName)
+        }
+        isLoading = false
+    }
+
+    val filteredApps by remember(installedApps, searchQuery, config.appRules) {
+        derivedStateOf {
+            val q = searchQuery.trim().lowercase()
+            val list = if (q.isEmpty()) {
+                installedApps
+            } else {
+                installedApps.filter {
+                    it.appName.lowercase().contains(q) || it.packageName.lowercase().contains(q)
+                }
+            }
+            list.sortedWith(
+                compareByDescending<InstalledAppItem> { config.appRules.containsKey(it.packageName) }
+                    .thenBy { it.appName.lowercase() }
+            )
+        }
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(horizontal = 18.dp)
+    ) {
+        Spacer(modifier = Modifier.height(14.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column {
+                Text(
+                    text = "PER-APP CONTROL",
+                    style = TextStyle(
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 1.6.sp,
+                        color = FlowGuardColors.TextMuted
+                    )
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "App Rules",
+                    style = TextStyle(
+                        fontSize = 26.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = (-0.5).sp,
+                        color = FlowGuardColors.TextPrimary
+                    )
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(Color(0xB3161920))
+                    .border(1.dp, FlowGuardColors.GlassBorderDim, CircleShape)
+                    .padding(horizontal = 12.dp, vertical = 7.dp)
+            ) {
+                Text(
+                    text = "${config.appRules.size} rules",
+                    style = TextStyle(
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = FlowGuardColors.AmberSoft,
+                        fontFeatureSettings = "tnum"
+                    )
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+
+        AppSearchBar(
+            query = searchQuery,
+            onQueryChange = { searchQuery = it }
+        )
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        if (isLoading) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(
+                    color = FlowGuardColors.AmberAccent,
+                    strokeWidth = 2.5.dp,
+                    modifier = Modifier.size(34.dp)
+                )
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(bottom = 108.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                items(
+                    items = filteredApps,
+                    key = { it.packageName }
+                ) { app ->
+                    val rule = config.appRules[app.packageName]
+                        ?: AppRule(packageName = app.packageName)
+
+                    AppRuleRowCard(
+                        app = app,
+                        rule = rule,
+                        packageManager = packageManager,
+                        expanded = expandedPkg == app.packageName,
+                        onExpandToggle = {
+                            expandedPkg = if (expandedPkg == app.packageName) null else app.packageName
+                        },
+                        onUpdateRule = { updated ->
+                            scope.launch {
+                                rulesRepository.setAppRule(updated)
+                            }
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppSearchBar(
+    query: String,
+    onQueryChange: (String) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(Color(0xBF151820))
+            .border(1.dp, FlowGuardColors.GlassBorderBright.copy(alpha = 0.25f), RoundedCornerShape(18.dp))
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Search,
+            contentDescription = "Search apps",
+            tint = FlowGuardColors.TextMuted,
+            modifier = Modifier.size(18.dp)
+        )
+        Spacer(modifier = Modifier.width(10.dp))
+        Box(modifier = Modifier.weight(1f)) {
+            if (query.isEmpty()) {
+                Text(
+                    text = "Search installed apps or packages...",
+                    style = TextStyle(fontSize = 14.sp, color = FlowGuardColors.TextMuted)
+                )
+            }
+            BasicTextField(
+                value = query,
+                onValueChange = onQueryChange,
+                singleLine = true,
+                cursorBrush = SolidColor(FlowGuardColors.AmberAccent),
+                textStyle = TextStyle(
+                    fontSize = 14.sp,
+                    color = FlowGuardColors.TextPrimary
+                ),
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+        if (query.isNotEmpty()) {
+            IconButton(
+                onClick = { onQueryChange("") },
+                modifier = Modifier.size(20.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Clear search",
+                    tint = FlowGuardColors.TextSecondary,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppRuleRowCard(
+    app: InstalledAppItem,
+    rule: AppRule,
+    packageManager: PackageManager,
+    expanded: Boolean,
+    onExpandToggle: () -> Unit,
+    onUpdateRule: (AppRule) -> Unit
+) {
+    val iconBitmap by produceState<ImageBitmap?>(initialValue = null, app.packageName) {
+        value = withContext(Dispatchers.IO) {
+            try {
+                packageManager.getApplicationIcon(app.packageName)
+                    .toBitmap(width = 96, height = 96)
+                    .asImageBitmap()
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
+    var draftDl by remember(rule.packageName, rule.downloadLimitKbps) {
+        mutableIntStateOf(rule.downloadLimitKbps)
+    }
+    var draftUl by remember(rule.packageName, rule.uploadLimitKbps) {
+        mutableIntStateOf(rule.uploadLimitKbps)
+    }
+
+    val statusText = remember(rule) {
+        when {
+            rule.isBlocked -> "Blocked from internet"
+            rule.downloadLimitKbps > 0 || rule.uploadLimitKbps > 0 -> {
+                val dl = if (rule.downloadLimitKbps > 0) "↓ ${formatKbpsLabel(rule.downloadLimitKbps)}" else "↓ Global"
+                val ul = if (rule.uploadLimitKbps > 0) "↑ ${formatKbpsLabel(rule.uploadLimitKbps)}" else "↑ Global"
+                "$dl  •  $ul"
+            }
+            else -> "Using global limits"
+        }
+    }
+
+    val glowColor = when {
+        rule.isBlocked -> FlowGuardColors.DangerRed
+        rule.downloadLimitKbps > 0 || rule.uploadLimitKbps > 0 -> FlowGuardColors.TealAccent
+        else -> null
+    }
+
+    SmokedGlassCard(
+        cornerRadius = 22.dp,
+        accentGlow = glowColor,
+        contentPadding = 14.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .animateContentSize(animationSpec = spring())
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onExpandToggle),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(42.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFF1A1D26)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val bmp = iconBitmap
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp,
+                            contentDescription = app.appName,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Apps,
+                            contentDescription = app.appName,
+                            tint = FlowGuardColors.TextMuted,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(12.dp))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = app.appName,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = TextStyle(
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = FlowGuardColors.TextPrimary
+                        )
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = statusText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = TextStyle(
+                            fontSize = 12.sp,
+                            color = when {
+                                rule.isBlocked -> FlowGuardColors.DangerRed
+                                rule.downloadLimitKbps > 0 || rule.uploadLimitKbps > 0 -> FlowGuardColors.TealSoft
+                                else -> FlowGuardColors.TextMuted
+                            },
+                            fontFeatureSettings = "tnum"
+                        )
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    GlassToggleSwitch(
+                        checked = rule.isBlocked,
+                        onCheckedChange = { blocked ->
+                            onUpdateRule(rule.copy(isBlocked = blocked))
+                        },
+                        activeColor = FlowGuardColors.DangerRed
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.Block,
+                            contentDescription = null,
+                            tint = if (rule.isBlocked) FlowGuardColors.DangerRed else FlowGuardColors.TextMuted,
+                            modifier = Modifier.size(10.dp)
+                        )
+                        Spacer(modifier = Modifier.width(2.dp))
+                        Text(
+                            text = if (rule.isBlocked) "Blocked" else "Block",
+                            style = TextStyle(
+                                fontSize = 10.sp,
+                                color = if (rule.isBlocked) FlowGuardColors.DangerRed else FlowGuardColors.TextMuted
+                            )
+                        )
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = expanded && !rule.isBlocked) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 14.dp)
+                ) {
+                    GlassTickSlider(
+                        kbps = draftDl,
+                        onKbpsPreview = { draftDl = it },
+                        onKbpsCommit = { dl ->
+                            onUpdateRule(rule.copy(downloadLimitKbps = dl, uploadLimitKbps = draftUl))
+                        },
+                        accentColor = FlowGuardColors.TealAccent,
+                        label = "App Download Limit",
+                        maxKbps = 25_000
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    GlassTickSlider(
+                        kbps = draftUl,
+                        onKbpsPreview = { draftUl = it },
+                        onKbpsCommit = { ul ->
+                            onUpdateRule(rule.copy(downloadLimitKbps = draftDl, uploadLimitKbps = ul))
+                        },
+                        accentColor = FlowGuardColors.AmberAccent,
+                        label = "App Upload Limit",
+                        maxKbps = 25_000
+                    )
+
+                    if (draftDl > 0 || draftUl > 0) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            Text(
+                                text = "Reset to Global",
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color(0x551E222B))
+                                    .border(1.dp, FlowGuardColors.GlassBorderDim, RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        draftDl = 0
+                                        draftUl = 0
+                                        onUpdateRule(
+                                            rule.copy(
+                                                downloadLimitKbps = 0,
+                                                uploadLimitKbps = 0
+                                            )
+                                        )
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                style = TextStyle(
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = FlowGuardColors.TextSecondary
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun loadUserApps(
+    pm: PackageManager,
+    selfPackage: String
+): List<InstalledAppItem> {
+    val apps = pm.getInstalledApplications(PackageManager.GET_META_DATA)
+    val result = ArrayList<InstalledAppItem>(apps.size)
+    for (info in apps) {
+        if (info.packageName == selfPackage) continue
+        val isUserApp = (info.flags and ApplicationInfo.FLAG_SYSTEM) == 0
+        val hasLauncher = pm.getLaunchIntentForPackage(info.packageName) != null
+        if (!isUserApp && !hasLauncher) continue
+
+        val label = try {
+            pm.getApplicationLabel(info).toString().ifBlank { info.packageName }
+        } catch (_: Exception) {
+            info.packageName
+        }
+        result.add(InstalledAppItem(packageName = info.packageName, appName = label))
+    }
+    return result.sortedBy { it.appName.lowercase() }
+}
