@@ -65,7 +65,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -84,11 +83,10 @@ import com.flowguard.app.data.RulesRepository
 import com.flowguard.app.network.EncryptionState
 import com.flowguard.app.network.EncryptionStatus
 import com.flowguard.app.network.NetworkMonitor
-import com.flowguard.app.network.SpeedStats
 import com.flowguard.app.ui.components.DeveloperFooterBadge
-import com.flowguard.app.ui.components.GlassRevealItem
 import com.flowguard.app.ui.components.GlassTickSlider
 import com.flowguard.app.ui.components.GlassToggleSwitch
+import com.flowguard.app.ui.components.LiquidGlassSegmentedControl
 import com.flowguard.app.ui.components.LiveSpeedGaugeAndSparkline
 import com.flowguard.app.ui.components.MAX_SLIDER_KBPS
 import com.flowguard.app.ui.components.SmokedGlassCard
@@ -113,19 +111,8 @@ fun DashboardScreen(
     val usage by rulesRepository.dailyUsageFlow.collectAsStateWithLifecycle(initialValue = DailyUsageStats())
     val monthlyHistory by rulesRepository.monthlyUsageHistoryFlow.collectAsStateWithLifecycle(initialValue = emptyList())
     val networkType by networkMonitor.networkType.collectAsStateWithLifecycle()
-    val speedStats by networkMonitor.speedStats.collectAsStateWithLifecycle()
     val encryptionStatus by networkMonitor.encryptionStatus.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
-
-    val dlHistory = remember { mutableStateListOf<Long>().apply { repeat(28) { add(0L) } } }
-    val ulHistory = remember { mutableStateListOf<Long>().apply { repeat(28) { add(0L) } } }
-
-    LaunchedEffect(speedStats) {
-        dlHistory.removeAt(0)
-        dlHistory.add(if (speedStats.isServiceRunning) speedStats.downloadBytesPerSec else 0L)
-        ulHistory.removeAt(0)
-        ulHistory.add(if (speedStats.isServiceRunning) speedStats.uploadBytesPerSec else 0L)
-    }
 
     var selectedProfile by remember { mutableStateOf(NetworkType.WIFI) }
     LaunchedEffect(networkType) {
@@ -140,9 +127,8 @@ fun DashboardScreen(
 
     var showCustomWgDialog by remember { mutableStateOf(false) }
 
-    val isShaperOn = speedStats.isShaperActive
-    val isEncryptionOn = config.encryptionEnabled ||
-        encryptionStatus.state == EncryptionState.CONNECTED ||
+    // Ground-truth runtime encryption state (prevents stale ON switches after kill/reboot)
+    val isEncryptionOn = encryptionStatus.state == EncryptionState.CONNECTED ||
         encryptionStatus.state == EncryptionState.HANDSHAKING ||
         encryptionStatus.state == EncryptionState.REGISTERING
 
@@ -152,119 +138,94 @@ fun DashboardScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item(key = "header") {
-            GlassRevealItem(index = 0) {
-                DashboardHeader(
-                    networkType = networkType,
-                    isAnyActive = speedStats.isServiceRunning
-                )
-            }
+            DashboardHeaderSection(
+                networkType = networkType,
+                networkMonitor = networkMonitor
+            )
         }
 
-        // Switch 1: Independent Traffic Shaper (Bandwidth + Per-App Rules, NO VPN Encryption required)
+        // Switch 1: Independent Speed Control (Traffic Shaper)
         item(key = "shaper_card") {
-            GlassRevealItem(index = 1) {
-                MasterShaperCard(
-                    isRunning = isShaperOn,
-                    isEncryptionAlsoOn = encryptionStatus.state == EncryptionState.CONNECTED,
-                    networkType = networkType,
-                    droppedIpv6Packets = speedStats.droppedIpv6Packets,
-                    activeAppRulesCount = activeRuleCount,
-                    onToggle = onToggleShaper
-                )
-            }
+            MasterShaperCardSection(
+                networkMonitor = networkMonitor,
+                isEncryptionAlsoOn = encryptionStatus.state == EncryptionState.CONNECTED,
+                networkType = networkType,
+                activeAppRulesCount = activeRuleCount,
+                onToggle = onToggleShaper
+            )
         }
 
         // Switch 2: Independent 1.1.1.1 WARP / Custom WireGuard VPN Encryption Switch
         item(key = "encryption_card") {
-            GlassRevealItem(index = 2) {
-                IndependentEncryptionCard(
-                    isEnabled = isEncryptionOn,
-                    encryptionStatus = encryptionStatus,
-                    selectedMode = config.encryptionMode,
-                    customConfig = config.customWireGuard,
-                    hasWarpKeys = config.warpCredentials.isValid,
-                    onToggle = { wantOn ->
-                        if (wantOn && config.encryptionMode == EncryptionMode.CUSTOM_WIREGUARD && !config.customWireGuard.isValid) {
-                            showCustomWgDialog = true
-                        } else {
-                            onToggleEncryption(wantOn)
-                        }
-                    },
-                    onSelectMode = { mode ->
-                        scope.launch {
-                            rulesRepository.setEncryptionMode(mode)
-                            if (isEncryptionOn) {
-                                if (mode == EncryptionMode.CUSTOM_WIREGUARD && !config.customWireGuard.isValid) {
-                                    showCustomWgDialog = true
-                                } else {
-                                    onReconnectEncryption()
-                                }
-                            }
-                        }
-                    },
-                    onOpenCustomConfig = { showCustomWgDialog = true },
-                    onRegenerateWarpKeys = {
-                        scope.launch {
-                            rulesRepository.clearWarpCredentials()
-                            if (isEncryptionOn && config.encryptionMode == EncryptionMode.WARP_AUTO) {
+            IndependentEncryptionCard(
+                isEnabled = isEncryptionOn,
+                encryptionStatus = encryptionStatus,
+                selectedMode = config.encryptionMode,
+                customConfig = config.customWireGuard,
+                hasWarpKeys = config.warpCredentials.isValid,
+                onToggle = { wantOn ->
+                    if (wantOn && config.encryptionMode == EncryptionMode.CUSTOM_WIREGUARD && !config.customWireGuard.isValid) {
+                        showCustomWgDialog = true
+                    } else {
+                        onToggleEncryption(wantOn)
+                    }
+                },
+                onSelectMode = { mode ->
+                    scope.launch {
+                        rulesRepository.setEncryptionMode(mode)
+                        if (isEncryptionOn) {
+                            if (mode == EncryptionMode.CUSTOM_WIREGUARD && !config.customWireGuard.isValid) {
+                                showCustomWgDialog = true
+                            } else {
                                 onReconnectEncryption()
                             }
                         }
                     }
-                )
-            }
+                },
+                onOpenCustomConfig = { showCustomWgDialog = true },
+                onRegenerateWarpKeys = {
+                    scope.launch {
+                        rulesRepository.clearWarpCredentials()
+                        if (isEncryptionOn && config.encryptionMode == EncryptionMode.WARP_AUTO) {
+                            onReconnectEncryption()
+                        }
+                    }
+                }
+            )
         }
 
+        // Isolated Live Speed Gauge — 500ms speed ticks ONLY recompose this card, keeping scrolling 120fps!
         item(key = "live_gauge") {
-            GlassRevealItem(index = 3) {
-                SmokedGlassCard(
-                    accentGlow = if (speedStats.isServiceRunning) FlowGuardColors.TealAccent else null,
-                    shimmerTrigger = speedStats.isServiceRunning
-                ) {
-                    LiveSpeedGaugeAndSparkline(
-                        dlBytesPerSec = speedStats.downloadBytesPerSec,
-                        ulBytesPerSec = speedStats.uploadBytesPerSec,
-                        dlHistory = dlHistory,
-                        ulHistory = ulHistory,
-                        isActive = speedStats.isServiceRunning
-                    )
-                }
-            }
+            LiveSpeedGaugeCard(networkMonitor = networkMonitor)
         }
 
         item(key = "global_limits") {
-            GlassRevealItem(index = 4) {
-                GlobalLimitsControlCard(
-                    limits = config.globalLimits,
-                    selectedProfile = selectedProfile,
-                    activeNetwork = networkType,
-                    onSelectProfile = { selectedProfile = it },
-                    onCommitLimits = { updated ->
-                        scope.launch {
-                            rulesRepository.updateGlobalLimits(updated)
-                        }
+            GlobalLimitsControlCard(
+                limits = config.globalLimits,
+                selectedProfile = selectedProfile,
+                activeNetwork = networkType,
+                onSelectProfile = { selectedProfile = it },
+                onCommitLimits = { updated ->
+                    scope.launch {
+                        rulesRepository.updateGlobalLimits(updated)
                     }
-                )
-            }
+                }
+            )
         }
 
         item(key = "usage_summary") {
-            GlassRevealItem(index = 5) {
-                DailyUsageSummaryCard(
-                    usage = usage,
-                    monthlyHistory = monthlyHistory,
-                    speedStats = speedStats,
-                    onResetUsage = {
-                        scope.launch { rulesRepository.resetDailyUsage() }
-                    }
-                )
-            }
+            DailyUsageSummaryCard(
+                usage = usage,
+                monthlyHistory = monthlyHistory,
+                networkMonitor = networkMonitor,
+                onResetUsage = {
+                    scope.launch { rulesRepository.resetDailyUsage() }
+                }
+            )
         }
 
         item(key = "dev_footer") {
-            GlassRevealItem(index = 6) {
-                DeveloperFooterBadge()
-            }
+            DeveloperFooterBadge()
         }
     }
 
@@ -287,10 +248,40 @@ fun DashboardScreen(
 }
 
 @Composable
-private fun DashboardHeader(
+private fun LiveSpeedGaugeCard(networkMonitor: NetworkMonitor) {
+    val speedStats by networkMonitor.speedStats.collectAsStateWithLifecycle()
+    val dlHistory = remember { mutableStateListOf<Long>().apply { repeat(28) { add(0L) } } }
+    val ulHistory = remember { mutableStateListOf<Long>().apply { repeat(28) { add(0L) } } }
+
+    LaunchedEffect(speedStats) {
+        dlHistory.removeAt(0)
+        dlHistory.add(if (speedStats.isServiceRunning) speedStats.downloadBytesPerSec else 0L)
+        ulHistory.removeAt(0)
+        ulHistory.add(if (speedStats.isServiceRunning) speedStats.uploadBytesPerSec else 0L)
+    }
+
+    SmokedGlassCard(
+        accentGlow = if (speedStats.isServiceRunning) FlowGuardColors.TealAccent else null,
+        shimmerTrigger = speedStats.isServiceRunning
+    ) {
+        LiveSpeedGaugeAndSparkline(
+            dlBytesPerSec = speedStats.downloadBytesPerSec,
+            ulBytesPerSec = speedStats.uploadBytesPerSec,
+            dlHistory = dlHistory,
+            ulHistory = ulHistory,
+            isActive = speedStats.isServiceRunning
+        )
+    }
+}
+
+@Composable
+private fun DashboardHeaderSection(
     networkType: NetworkType,
-    isAnyActive: Boolean
+    networkMonitor: NetworkMonitor
 ) {
+    val speedStats by networkMonitor.speedStats.collectAsStateWithLifecycle()
+    val isAnyActive = speedStats.isServiceRunning
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -358,14 +349,17 @@ private fun DashboardHeader(
 }
 
 @Composable
-private fun MasterShaperCard(
-    isRunning: Boolean,
+private fun MasterShaperCardSection(
+    networkMonitor: NetworkMonitor,
     isEncryptionAlsoOn: Boolean,
     networkType: NetworkType,
-    droppedIpv6Packets: Long,
     activeAppRulesCount: Int,
     onToggle: (Boolean) -> Unit
 ) {
+    val speedStats by networkMonitor.speedStats.collectAsStateWithLifecycle()
+    val isRunning = speedStats.isShaperActive
+    val droppedIpv6Packets = speedStats.droppedIpv6Packets
+
     val badgeBg by animateColorAsState(
         targetValue = if (isRunning) FlowGuardColors.AmberGlow else Color(0xFF1A202D),
         label = "shaperBadgeBg"
@@ -639,35 +633,19 @@ private fun IndependentEncryptionCard(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Mode selector: 1.1.1.1 WARP Auto vs Custom WireGuard
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(FlowGuardColors.TrackDark)
-                    .border(1.dp, FlowGuardColors.GlassBorderDim, RoundedCornerShape(14.dp))
-                    .padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                ProfileSegmentChip(
-                    label = "1.1.1.1 WARP",
-                    icon = Icons.Rounded.AutoFixHigh,
-                    selected = selectedMode == EncryptionMode.WARP_AUTO,
-                    isLiveNetwork = isConnected && selectedMode == EncryptionMode.WARP_AUTO,
-                    activeColor = FlowGuardColors.TealAccent,
-                    onClick = { onSelectMode(EncryptionMode.WARP_AUTO) },
-                    modifier = Modifier.weight(1f)
-                )
-                ProfileSegmentChip(
-                    label = "WireGuard",
-                    icon = Icons.Rounded.VpnKey,
-                    selected = selectedMode == EncryptionMode.CUSTOM_WIREGUARD,
-                    isLiveNetwork = isConnected && selectedMode == EncryptionMode.CUSTOM_WIREGUARD,
-                    activeColor = FlowGuardColors.WarpCyan,
-                    onClick = { onSelectMode(EncryptionMode.CUSTOM_WIREGUARD) },
-                    modifier = Modifier.weight(1f)
-                )
-            }
+            // Liquid Glass sliding switcher: 1.1.1.1 WARP <-> Custom WireGuard
+            LiquidGlassSegmentedControl(
+                selectedIndex = if (selectedMode == EncryptionMode.WARP_AUTO) 0 else 1,
+                leftLabel = if (isConnected && selectedMode == EncryptionMode.WARP_AUTO) "1.1.1.1 WARP •" else "1.1.1.1 WARP",
+                leftIcon = Icons.Rounded.AutoFixHigh,
+                leftColor = FlowGuardColors.TealAccent,
+                rightLabel = if (isConnected && selectedMode == EncryptionMode.CUSTOM_WIREGUARD) "WireGuard •" else "WireGuard",
+                rightIcon = Icons.Rounded.VpnKey,
+                rightColor = FlowGuardColors.WarpCyan,
+                onSelect = { idx ->
+                    onSelectMode(if (idx == 0) EncryptionMode.WARP_AUTO else EncryptionMode.CUSTOM_WIREGUARD)
+                }
+            )
 
             Spacer(modifier = Modifier.height(10.dp))
 
@@ -1035,34 +1013,19 @@ private fun GlobalLimitsControlCard(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(FlowGuardColors.TrackDark)
-                    .border(1.dp, FlowGuardColors.GlassBorderDim, RoundedCornerShape(16.dp))
-                    .padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                ProfileSegmentChip(
-                    label = "Wi-Fi",
-                    icon = Icons.Rounded.Wifi,
-                    selected = isWifi,
-                    isLiveNetwork = activeNetwork == NetworkType.WIFI,
-                    activeColor = FlowGuardColors.TealAccent,
-                    onClick = { onSelectProfile(NetworkType.WIFI) },
-                    modifier = Modifier.weight(1f)
-                )
-                ProfileSegmentChip(
-                    label = "Mobile Data",
-                    icon = Icons.Rounded.CellTower,
-                    selected = !isWifi,
-                    isLiveNetwork = activeNetwork == NetworkType.MOBILE,
-                    activeColor = FlowGuardColors.AmberAccent,
-                    onClick = { onSelectProfile(NetworkType.MOBILE) },
-                    modifier = Modifier.weight(1f)
-                )
-            }
+            // Liquid Glass sliding switcher: Wi-Fi <-> Mobile Data
+            LiquidGlassSegmentedControl(
+                selectedIndex = if (isWifi) 0 else 1,
+                leftLabel = if (activeNetwork == NetworkType.WIFI) "Wi-Fi •" else "Wi-Fi",
+                leftIcon = Icons.Rounded.Wifi,
+                leftColor = FlowGuardColors.TealAccent,
+                rightLabel = if (activeNetwork == NetworkType.MOBILE) "Mobile Data •" else "Mobile Data",
+                rightIcon = Icons.Rounded.CellTower,
+                rightColor = FlowGuardColors.AmberAccent,
+                onSelect = { idx ->
+                    onSelectProfile(if (idx == 0) NetworkType.WIFI else NetworkType.MOBILE)
+                }
+            )
 
             Spacer(modifier = Modifier.height(18.dp))
 
@@ -1142,59 +1105,10 @@ private fun GlobalLimitsControlCard(
 }
 
 @Composable
-private fun ProfileSegmentChip(
-    label: String,
-    icon: ImageVector,
-    selected: Boolean,
-    isLiveNetwork: Boolean,
-    activeColor: Color,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val bgColor by animateColorAsState(
-        targetValue = if (selected) activeColor.copy(alpha = 0.24f) else Color.Transparent,
-        label = "segmentChipBg"
-    )
-    val borderColor by animateColorAsState(
-        targetValue = if (selected) activeColor.copy(alpha = 0.55f) else Color.Transparent,
-        label = "segmentChipBorder"
-    )
-
-    Row(
-        modifier = modifier
-            .clip(RoundedCornerShape(12.dp))
-            .background(bgColor)
-            .border(width = 1.dp, color = borderColor, shape = RoundedCornerShape(12.dp))
-            .glassPressScale(onClick)
-            .padding(horizontal = 10.dp, vertical = 9.dp),
-        horizontalArrangement = Arrangement.Center,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = if (selected) activeColor else FlowGuardColors.TextMuted,
-            modifier = Modifier.size(15.dp)
-        )
-        Spacer(modifier = Modifier.width(6.dp))
-        Text(
-            text = if (isLiveNetwork) "$label •" else label,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            style = TextStyle(
-                fontSize = 12.sp,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                color = if (selected) FlowGuardColors.TextPrimary else FlowGuardColors.TextMuted
-            )
-        )
-    }
-}
-
-@Composable
 private fun DailyUsageSummaryCard(
     usage: DailyUsageStats,
     monthlyHistory: List<DailyUsageStats>,
-    speedStats: SpeedStats,
+    networkMonitor: NetworkMonitor,
     onResetUsage: () -> Unit
 ) {
     var showMonthlyHistory by remember { mutableStateOf(false) }
@@ -1271,17 +1185,7 @@ private fun DailyUsageSummaryCard(
                 )
             }
 
-            if (speedStats.isServiceRunning) {
-                Spacer(modifier = Modifier.height(10.dp))
-                Text(
-                    text = "Current session: ↓ ${formatBytesTotal(speedStats.totalSessionRxBytes)}  ↑ ${formatBytesTotal(speedStats.totalSessionTxBytes)}",
-                    style = TextStyle(
-                        fontSize = 11.sp,
-                        color = FlowGuardColors.TextMuted,
-                        fontFeatureSettings = "tnum"
-                    )
-                )
-            }
+            SessionUsageCaption(networkMonitor = networkMonitor)
 
             Spacer(modifier = Modifier.height(12.dp))
 
@@ -1401,6 +1305,22 @@ private fun DailyUsageSummaryCard(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SessionUsageCaption(networkMonitor: NetworkMonitor) {
+    val speedStats by networkMonitor.speedStats.collectAsStateWithLifecycle()
+    if (speedStats.isServiceRunning) {
+        Spacer(modifier = Modifier.height(10.dp))
+        Text(
+            text = "Current session: ↓ ${formatBytesTotal(speedStats.totalSessionRxBytes)}  ↑ ${formatBytesTotal(speedStats.totalSessionTxBytes)}",
+            style = TextStyle(
+                fontSize = 11.sp,
+                color = FlowGuardColors.TextMuted,
+                fontFeatureSettings = "tnum"
+            )
+        )
     }
 }
 

@@ -317,11 +317,20 @@ class PacketRouter(
                 tunLocalIpBytes = TUN_LOCAL_IPV4_BYTES,
                 protectDatagram = protectDatagram,
                 onStateChanged = onStateChanged,
-                onDecryptedPacket = { pkt, len -> handleDecryptedWireGuardPacket(pkt, len) }
+                onDecryptedPacket = { pkt, len -> handleDecryptedWireGuardPacket(pkt, len) },
+                onLocalIcmpFeedback = { icmpPkt, len ->
+                    synchronized(tunWriteLock) {
+                        writePacketToTun(icmpPkt, len)
+                    }
+                }
             )
             wireGuardTunnel = tunnel
             tunnel.start()
         }
+    }
+
+    fun rebindWireGuardSocket() {
+        wireGuardTunnel?.requestSocketRebind()
     }
 
     fun disableWireGuard() {
@@ -423,7 +432,10 @@ class PacketRouter(
             }
             if (version != 4) continue
 
-            handleIpv4Packet(tunReadArray, bytesRead)
+            try {
+                handleIpv4Packet(tunReadArray, bytesRead)
+            } catch (_: Throwable) {
+            }
         }
     }
 

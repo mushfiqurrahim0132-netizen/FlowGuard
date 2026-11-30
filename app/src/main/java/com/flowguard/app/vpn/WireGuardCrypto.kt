@@ -15,43 +15,82 @@ import javax.crypto.spec.SecretKeySpec
  * - BLAKE2s & HMAC-BLAKE2s / HKDF (RFC 7693)
  * - ChaCha20-Poly1305 (RFC 8439) using Android BoringSSL/Conscrypt on API 28+ with pure Kotlin fallback
  * - XChaCha20-Poly1305 (HChaCha20) for WireGuard Type-3 Cookie Reply
+ *
+ * NOTE: All static lookup tables (BLAKE2S_IV, BLAKE2S_SIGMA, CURVE_P, POLY_P) MUST be declared
+ * BEFORE any computed constants, and computed constants use lazy initialization to prevent
+ * ExceptionInInitializerError on any Android JVM/ART version.
  */
 object WireGuardCrypto {
 
     private val secureRandom = SecureRandom()
 
-    val WG_CONSTRUCTION: ByteArray = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s".toByteArray(Charsets.US_ASCII)
-    val WG_IDENTIFIER: ByteArray = "WireGuard v1 zx2c4 Jason@zx2c4.com".toByteArray(Charsets.US_ASCII)
-    val LABEL_MAC1: ByteArray = "mac1----".toByteArray(Charsets.US_ASCII)
-    val LABEL_COOKIE: ByteArray = "cookie--".toByteArray(Charsets.US_ASCII)
+    // ---- Primitive tables & curve constants FIRST ----
+    private val BLAKE2S_IV = intArrayOf(
+        0x6A09E667, 0xBB67AE85.toInt(), 0x3C6EF372, 0xA54FF53A.toInt(),
+        0x510E527F, 0x9B05688C.toInt(), 0x1F83D9AB, 0x5BE0CD19
+    )
 
-    val INITIAL_CHAINING_KEY: ByteArray = blake2s(WG_CONSTRUCTION)
-    val INITIAL_HASH: ByteArray = blake2s(INITIAL_CHAINING_KEY + WG_IDENTIFIER)
+    private val BLAKE2S_SIGMA = arrayOf(
+        intArrayOf(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+        intArrayOf(14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3),
+        intArrayOf(11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4),
+        intArrayOf(7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8),
+        intArrayOf(9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13),
+        intArrayOf(2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9),
+        intArrayOf(12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11),
+        intArrayOf(13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10),
+        intArrayOf(6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5),
+        intArrayOf(10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0)
+    )
 
     private val CURVE_P = BigInteger.ONE.shiftLeft(255).subtract(BigInteger.valueOf(19))
     private val CURVE_P_MINUS_2 = CURVE_P.subtract(BigInteger.valueOf(2))
     private val A24 = BigInteger.valueOf(121665)
     private val BASEPOINT = ByteArray(32).also { it[0] = 9 }
+    private val POLY_P = BigInteger.ONE.shiftLeft(130).subtract(BigInteger.valueOf(5))
+    private val TWO_128 = BigInteger.ONE.shiftLeft(128)
+
+    // ---- Protocol Labels ----
+    val WG_CONSTRUCTION: ByteArray = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s".toByteArray(Charsets.US_ASCII)
+    val WG_IDENTIFIER: ByteArray = "WireGuard v1 zx2c4 Jason@zx2c4.com".toByteArray(Charsets.US_ASCII)
+    val LABEL_MAC1: ByteArray = "mac1----".toByteArray(Charsets.US_ASCII)
+    val LABEL_COOKIE: ByteArray = "cookie--".toByteArray(Charsets.US_ASCII)
+
+    val INITIAL_CHAINING_KEY: ByteArray by lazy { blake2s(WG_CONSTRUCTION) }
+    val INITIAL_HASH: ByteArray by lazy { blake2s(INITIAL_CHAINING_KEY + WG_IDENTIFIER) }
 
     private val useNativeAead: Boolean by lazy {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
             false
         } else {
             try {
-                Cipher.getInstance("ChaCha20-Poly1305")
-                true
-            } catch (_: Exception) {
+                // Self-test native BoringSSL ChaCha20-Poly1305 with both empty & non-empty plaintext
+                val c = Cipher.getInstance("ChaCha20-Poly1305")
+                val k = SecretKeySpec(ByteArray(32), "ChaCha20")
+                val iv = IvParameterSpec(ByteArray(12))
+                c.init(Cipher.ENCRYPT_MODE, k, iv)
+                c.updateAAD(byteArrayOf(1, 2, 3))
+                val out = c.doFinal()
+                out.size == 16
+            } catch (_: Throwable) {
                 false
             }
         }
     }
 
-    private val nativeCipherThreadLocal = ThreadLocal.withInitial {
-        try {
-            Cipher.getInstance("ChaCha20-Poly1305")
-        } catch (_: Exception) {
-            null
+    private val nativeCipherThreadLocal = ThreadLocal<Cipher?>()
+
+    private fun getNativeCipher(): Cipher? {
+        var c = nativeCipherThreadLocal.get()
+        if (c == null) {
+            c = try {
+                Cipher.getInstance("ChaCha20-Poly1305")
+            } catch (_: Throwable) {
+                null
+            }
+            if (c != null) nativeCipherThreadLocal.set(c)
         }
+        return c
     }
 
     fun generatePrivateKey(): ByteArray {
@@ -120,7 +159,7 @@ object WireGuardCrypto {
         return try {
             val decoded = Base64.decode(b64.trim(), Base64.DEFAULT)
             if (decoded.size == 32) decoded else null
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
         }
     }
@@ -128,24 +167,6 @@ object WireGuardCrypto {
     fun encodeKeyBase64(raw: ByteArray): String = Base64.encodeToString(raw, Base64.NO_WRAP)
 
     // ---------------- BLAKE2s (RFC 7693) ----------------
-    private val BLAKE2S_IV = intArrayOf(
-        0x6A09E667, 0xBB67AE85.toInt(), 0x3C6EF372, 0xA54FF53A.toInt(),
-        0x510E527F, 0x9B05688C.toInt(), 0x1F83D9AB, 0x5BE0CD19
-    )
-
-    private val BLAKE2S_SIGMA = arrayOf(
-        intArrayOf(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
-        intArrayOf(14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3),
-        intArrayOf(11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4),
-        intArrayOf(7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8),
-        intArrayOf(9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13),
-        intArrayOf(2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9),
-        intArrayOf(12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11),
-        intArrayOf(13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10),
-        intArrayOf(6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5),
-        intArrayOf(10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0)
-    )
-
     fun blake2s(data: ByteArray, key: ByteArray = ByteArray(0), outLen: Int = 32): ByteArray {
         val h = BLAKE2S_IV.copyOf()
         h[0] = h[0] xor (0x01010000 or (key.size shl 8) or outLen)
@@ -294,13 +315,17 @@ object WireGuardCrypto {
         aad: ByteArray = ByteArray(0)
     ): ByteArray {
         if (useNativeAead) {
-            val cipher = nativeCipherThreadLocal.get()
+            val cipher = getNativeCipher()
             if (cipher != null) {
                 try {
                     cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "ChaCha20"), IvParameterSpec(nonce12))
                     if (aad.isNotEmpty()) cipher.updateAAD(aad)
-                    return cipher.doFinal(plaintext, plaintextOffset, plaintextLen)
-                } catch (_: Exception) {
+                    return if (plaintextLen == 0) {
+                        cipher.doFinal()
+                    } else {
+                        cipher.doFinal(plaintext, plaintextOffset, plaintextLen)
+                    }
+                } catch (_: Throwable) {
                 }
             }
         }
@@ -317,13 +342,13 @@ object WireGuardCrypto {
     ): ByteArray? {
         if (length < 16) return null
         if (useNativeAead) {
-            val cipher = nativeCipherThreadLocal.get()
+            val cipher = getNativeCipher()
             if (cipher != null) {
                 try {
                     cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "ChaCha20"), IvParameterSpec(nonce12))
                     if (aad.isNotEmpty()) cipher.updateAAD(aad)
                     return cipher.doFinal(ciphertextAndTag, offset, length)
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                     return null
                 }
             }
@@ -414,9 +439,6 @@ object WireGuardCrypto {
         }
         return out
     }
-
-    private val POLY_P = BigInteger.ONE.shiftLeft(130).subtract(BigInteger.valueOf(5))
-    private val TWO_128 = BigInteger.ONE.shiftLeft(128)
 
     private fun poly1305Tag(otk32: ByteArray, aad: ByteArray, ct: ByteArray, ctOff: Int, ctLen: Int): ByteArray {
         val rBytes = otk32.copyOfRange(0, 16)

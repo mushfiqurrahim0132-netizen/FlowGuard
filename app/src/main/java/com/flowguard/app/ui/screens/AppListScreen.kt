@@ -4,8 +4,6 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.util.LruCache
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -26,7 +24,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -72,7 +70,6 @@ import com.flowguard.app.data.AppRule
 import com.flowguard.app.data.FlowGuardConfig
 import com.flowguard.app.data.RulesRepository
 import com.flowguard.app.ui.components.DeveloperFooterBadge
-import com.flowguard.app.ui.components.GlassRevealItem
 import com.flowguard.app.ui.components.GlassTickSlider
 import com.flowguard.app.ui.components.GlassToggleSwitch
 import com.flowguard.app.ui.components.MAX_SLIDER_KBPS
@@ -85,7 +82,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private object AppIconCache {
-    private val cache = LruCache<String, ImageBitmap>(180)
+    private val cache = LruCache<String, ImageBitmap>(240)
     fun get(pkg: String): ImageBitmap? = synchronized(cache) { cache.get(pkg) }
     fun put(pkg: String, bmp: ImageBitmap) {
         synchronized(cache) { cache.put(pkg, bmp) }
@@ -212,31 +209,28 @@ fun AppListScreen(
                 contentPadding = PaddingValues(bottom = 108.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                itemsIndexed(
+                items(
                     items = filteredApps,
-                    key = { _, item -> item.packageName },
-                    contentType = { _, _ -> "app_rule_card" }
-                ) { index, app ->
+                    key = { it.packageName },
+                    contentType = { "app_rule_card" }
+                ) { app ->
                     val rule = config.appRules[app.packageName]
                         ?: AppRule(packageName = app.packageName)
 
-                    // Subtle GPU float-in (staggered only on first visible viewport so fast scrolling stays 60/120fps)
-                    GlassRevealItem(index = if (index < 6) index else 0) {
-                        AppRuleRowCard(
-                            app = app,
-                            rule = rule,
-                            packageManager = packageManager,
-                            expanded = expandedPkg == app.packageName,
-                            onExpandToggle = {
-                                expandedPkg = if (expandedPkg == app.packageName) null else app.packageName
-                            },
-                            onUpdateRule = { updated ->
-                                scope.launch {
-                                    rulesRepository.setAppRule(updated)
-                                }
+                    AppRuleRowCard(
+                        app = app,
+                        rule = rule,
+                        packageManager = packageManager,
+                        expanded = expandedPkg == app.packageName,
+                        onExpandToggle = {
+                            expandedPkg = if (expandedPkg == app.packageName) null else app.packageName
+                        },
+                        onUpdateRule = { updated ->
+                            scope.launch {
+                                rulesRepository.setAppRule(updated)
                             }
-                        )
-                    }
+                        }
+                    )
                 }
 
                 item(key = "apps_dev_footer") {
@@ -322,7 +316,7 @@ private fun AppRuleRowCard(
                         .asImageBitmap()
                     AppIconCache.put(app.packageName, bmp)
                     bmp
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                     null
                 }
             }
@@ -361,11 +355,9 @@ private fun AppRuleRowCard(
     SmokedGlassCard(
         cornerRadius = 22.dp,
         accentGlow = glowColor,
-        shimmerTrigger = rule.isBlocked || rule.downloadLimitKbps > 0 || rule.uploadLimitKbps > 0,
+        shimmerTrigger = false,
         contentPadding = 14.dp,
-        modifier = Modifier
-            .fillMaxWidth()
-            .animateContentSize(animationSpec = spring())
+        modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Row(
@@ -618,7 +610,7 @@ private fun loadUserApps(
 
         val label = try {
             pm.getApplicationLabel(info).toString().ifBlank { info.packageName }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             info.packageName
         }
         result.add(InstalledAppItem(packageName = info.packageName, appName = label))

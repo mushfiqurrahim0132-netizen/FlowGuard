@@ -18,7 +18,7 @@ data class WireGuardParams(
     val presharedKey: ByteArray = ByteArray(32),
     val endpointHost: String,
     val endpointPort: Int,
-    val fallbackPorts: List<Int> = emptyList(),
+    val fallbackEndpoints: List<Pair<String, Int>> = emptyList(),
     val localIpv4Bytes: ByteArray,
     val reservedBytes: ByteArray = byteArrayOf(0, 0, 0),
     val mtu: Int = 1280,
@@ -26,18 +26,20 @@ data class WireGuardParams(
 )
 
 /**
- * High-speed Layer-3 WireGuard / Cloudflare WARP tunnel engine.
- * - Encrypts raw IPv4 packets using Noise_IKpsk2 + ChaCha20-Poly1305 (BoringSSL hardware-accelerated on API 28+).
- * - Performs zero-restart 1-to-1 IPv4 NAT between FlowGuard TUN IP (10.0.0.2) and WireGuard assigned IP (e.g. 172.16.0.2).
- * - Clamps outgoing TCP SYN MSS to (mtu - 40) to eliminate fragmentation and maximize speed.
- * - Supports Cloudflare WARP 3-byte client_id routing header & automatic port fallback (2408 -> 4500 -> 500 -> 1701).
+ * High-speed, crash-proof Layer-3 WireGuard / Cloudflare WARP tunnel engine.
+ * - Noise_IKpsk2 + ChaCha20-Poly1305 (BoringSSL hardware-accelerated on API 28+).
+ * - Zero-restart 1-to-1 IPv4 NAT between FlowGuard TUN IP (10.0.0.2) and WG local IP (e.g. 172.16.0.2).
+ * - Clamps TCP SYN/SYN-ACK MSS to (mtu - 40) AND replies ICMP Fragmentation-Needed (Type 3 Code 4)
+ *   for oversized UDP/QUIC packets so Chrome/YouTube/Instagram run at full speed with zero stalls.
+ * - Multi-endpoint + multi-port automatic failover for restrictive ISPs & automatic socket rebind on Wi-Fi/Mobile handoff.
  */
 class WireGuardTunnel(
     private val params: WireGuardParams,
     private val tunLocalIpBytes: ByteArray,
     private val protectDatagram: (DatagramSocket) -> Boolean,
     private val onStateChanged: (connected: Boolean, endpointLabel: String, detail: String) -> Unit,
-    private val onDecryptedPacket: (ipv4Packet: ByteArray, length: Int) -> Unit
+    private val onDecryptedPacket: (ipv4Packet: ByteArray, length: Int) -> Unit,
+    private val onLocalIcmpFeedback: (icmpPacket: ByteArray, length: Int) -> Unit = { _, _ -> }
 ) {
     companion object {
         private const val MSG_INITIATION = 1
@@ -45,19 +47,19 @@ class WireGuardTunnel(
         private const val MSG_COOKIE = 3
         private const val MSG_TRANSPORT = 4
 
-        private const val KEEPALIVE_MS = 22_000L
+        private const val KEEPALIVE_MS = 20_000L
         private const val REKEY_AFTER_MS = 120_000L
-        private const val HANDSHAKE_RETRY_MS = 3_000L
+        private const val HANDSHAKE_RETRY_MS = 2_000L
         private const val SOCKET_BUF_SIZE = 2 * 1024 * 1024
     }
 
     private val random = SecureRandom()
     private val running = AtomicBoolean(false)
     private val handshakeLock = Any()
+    private val txLock = Any()
 
     @Volatile
     private var channel: DatagramChannel? = null
-
     @Volatile
     private var activeEndpoint: InetSocketAddress? = null
     @Volatile
@@ -67,7 +69,6 @@ class WireGuardTunnel(
     private val mac1Key = WireGuardCrypto.blake2s(WireGuardCrypto.LABEL_MAC1 + params.peerPublicKey)
     private val cookieKey = WireGuardCrypto.blake2s(WireGuardCrypto.LABEL_COOKIE + params.peerPublicKey)
 
-    // Handshake ephemeral state
     private var pendingLocalIndex: Int = 0
     private var pendingEphPriv: ByteArray? = null
     private var pendingChainingKey: ByteArray? = null
@@ -76,7 +77,6 @@ class WireGuardTunnel(
     private var lastCookie: ByteArray? = null
     private var lastCookieTimeMs: Long = 0L
 
-    // Active transport keys
     @Volatile
     private var sendKey: ByteArray? = null
     @Volatile
@@ -92,7 +92,6 @@ class WireGuardTunnel(
     @Volatile
     private var lastInboundMs: Long = 0L
 
-    // Previous session keys kept briefly during rekey rotation
     @Volatile
     private var prevRecvKey: ByteArray? = null
     @Volatile
@@ -101,16 +100,16 @@ class WireGuardTunnel(
     private val txCounter = AtomicLong(0L)
     private var rxThread: Thread? = null
     private var timerThread: Thread? = null
-    private val txLock = Any()
 
-    private val portCandidates: List<Int> = buildList {
-        add(params.endpointPort)
-        for (p in params.fallbackPorts) {
-            if (!contains(p)) add(p)
+    private val endpointCandidates: List<Pair<String, Int>> = buildList {
+        add(params.endpointHost to params.endpointPort)
+        for (pair in params.fallbackEndpoints) {
+            if (!contains(pair)) add(pair)
         }
     }
-    private var currentPortIndex = 0
-    private var handshakeAttemptsOnPort = 0
+    private var currentCandidateIndex = 0
+    private var attemptsOnCurrentCandidate = 0
+    private val rebindRequested = AtomicBoolean(false)
 
     val isHandshakeEstablished: Boolean
         get() = sendKey != null && recvKey != null && lastHandshakeMs > 0L
@@ -118,29 +117,45 @@ class WireGuardTunnel(
     fun start() {
         if (!running.compareAndSet(false, true)) return
 
-        rxThread = Thread({ runReceiverLoop() }, "FlowGuard-WG-RX").apply {
+        rxThread = Thread({
+            try {
+                runReceiverLoop()
+            } catch (t: Throwable) {
+                if (running.get()) {
+                    onStateChanged(false, activeEndpointLabel, "Tunnel error: ${t.message ?: "stopped"}")
+                }
+            }
+        }, "FlowGuard-WG-RX").apply {
             priority = Thread.MAX_PRIORITY
             start()
         }
-        timerThread = Thread({ runMaintenanceLoop() }, "FlowGuard-WG-Timer").apply {
+
+        timerThread = Thread({
+            try {
+                runMaintenanceLoop()
+            } catch (_: Throwable) {
+            }
+        }, "FlowGuard-WG-Timer").apply {
             priority = Thread.NORM_PRIORITY
             start()
         }
     }
 
+    fun requestSocketRebind() {
+        if (!running.get()) return
+        rebindRequested.set(true)
+    }
+
     fun stop() {
         if (!running.compareAndSet(true, false)) return
-        try {
-            channel?.close()
-        } catch (_: Exception) {
-        }
+        try { channel?.close() } catch (_: Throwable) {}
         channel = null
         sendKey = null
         recvKey = null
         rxThread?.interrupt()
         timerThread?.interrupt()
-        try { rxThread?.join(400) } catch (_: Exception) {}
-        try { timerThread?.join(400) } catch (_: Exception) {}
+        try { rxThread?.join(400) } catch (_: Throwable) {}
+        try { timerThread?.join(400) } catch (_: Throwable) {}
         rxThread = null
         timerThread = null
     }
@@ -151,12 +166,16 @@ class WireGuardTunnel(
         val ep = activeEndpoint ?: return false
         if (!running.get() || length < 20) return false
 
-        // Copy packet so we can safely NAT src IP & clamp TCP MSS without mutating caller buffer
+        // Enforce WireGuard MTU via ICMPv4 Fragmentation Needed (Type 3 Code 4) so QUIC/UDP & TCP auto-adapt PMTU
+        if (length > params.mtu) {
+            sendIcmpFragNeeded(packet, length, params.mtu)
+            return false
+        }
+
         val ipCopy = packet.copyOf(length)
         rewriteIpv4Address(ipCopy, length, isSource = true, newIp = params.localIpv4Bytes)
         clampTcpSynMss(ipCopy, length, (params.mtu - 40).coerceIn(1160, 1380))
 
-        // Pad plaintext to multiple of 16 bytes per WireGuard spec
         val paddedLen = (length + 15) and 15.inv()
         val plaintext = if (paddedLen == length) ipCopy else ipCopy.copyOf(paddedLen)
 
@@ -179,25 +198,25 @@ class WireGuardTunnel(
             }
             lastOutboundMs = SystemClock.elapsedRealtime()
             true
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
+            rebindRequested.set(true)
             false
         }
     }
 
-    private fun openChannelForCurrentPort(): Boolean {
-        try {
-            channel?.close()
-        } catch (_: Exception) {
-        }
+    private fun openChannelForCurrentCandidate(): Boolean {
+        try { channel?.close() } catch (_: Throwable) {}
         return try {
-            val hostAddr = InetAddress.getByName(params.endpointHost)
-            val port = portCandidates[currentPortIndex % portCandidates.size]
+            val (host, port) = endpointCandidates[currentCandidateIndex % endpointCandidates.size]
+            val hostAddr = InetAddress.getByName(host)
             val ep = InetSocketAddress(hostAddr, port)
             val ch = DatagramChannel.open().apply {
                 configureBlocking(true)
-                socket().receiveBufferSize = SOCKET_BUF_SIZE
-                socket().sendBufferSize = SOCKET_BUF_SIZE
-                socket().soTimeout = 2_000
+                try {
+                    socket().receiveBufferSize = SOCKET_BUF_SIZE
+                    socket().sendBufferSize = SOCKET_BUF_SIZE
+                } catch (_: Throwable) {
+                }
             }
             if (!protectDatagram(ch.socket())) {
                 ch.close()
@@ -205,28 +224,39 @@ class WireGuardTunnel(
             }
             channel = ch
             activeEndpoint = ep
-            activeEndpointLabel = "${params.endpointHost}:$port"
+            activeEndpointLabel = "$host:$port"
             true
-        } catch (e: Exception) {
-            onStateChanged(false, activeEndpointLabel, "Endpoint resolve error: ${e.message ?: "offline"}")
+        } catch (t: Throwable) {
+            onStateChanged(false, activeEndpointLabel, "Resolving endpoint: ${t.message ?: "retrying..."}")
             false
         }
     }
 
     private fun runReceiverLoop() {
-        if (!openChannelForCurrentPort()) {
-            return
+        var opened = openChannelForCurrentCandidate()
+        while (running.get() && !opened) {
+            try { Thread.sleep(1_200L) } catch (_: InterruptedException) { break }
+            if (endpointCandidates.size > 1) {
+                currentCandidateIndex = (currentCandidateIndex + 1) % endpointCandidates.size
+            }
+            opened = openChannelForCurrentCandidate()
         }
+        if (!running.get()) return
+
         onStateChanged(false, activeEndpointLabel, "Handshaking with ${params.label}...")
         sendHandshakeInitiation()
 
         val recvBuf = ByteBuffer.allocate(4096)
         while (running.get()) {
-            val ch = channel ?: break
+            val ch = channel
+            if (ch == null || !ch.isOpen) {
+                try { Thread.sleep(100L) } catch (_: InterruptedException) { break }
+                continue
+            }
             recvBuf.clear()
             val sender = try {
                 ch.receive(recvBuf)
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 if (!running.get()) break
                 continue
             }
@@ -249,30 +279,36 @@ class WireGuardTunnel(
     private fun runMaintenanceLoop() {
         while (running.get()) {
             try {
-                Thread.sleep(1_000L)
+                Thread.sleep(750L)
             } catch (_: InterruptedException) {
                 if (!running.get()) break
             }
             if (!running.get()) break
+
+            if (rebindRequested.compareAndSet(true, false)) {
+                openChannelForCurrentCandidate()
+                sendHandshakeInitiation()
+                continue
+            }
 
             val now = SystemClock.elapsedRealtime()
             val established = isHandshakeEstablished
 
             if (!established) {
                 if (now - lastOutboundMs >= HANDSHAKE_RETRY_MS) {
-                    handshakeAttemptsOnPort++
-                    if (handshakeAttemptsOnPort >= 2 && portCandidates.size > 1) {
-                        currentPortIndex = (currentPortIndex + 1) % portCandidates.size
-                        handshakeAttemptsOnPort = 0
-                        openChannelForCurrentPort()
-                        onStateChanged(false, activeEndpointLabel, "Switching port -> $activeEndpointLabel")
+                    attemptsOnCurrentCandidate++
+                    if (attemptsOnCurrentCandidate >= 2 && endpointCandidates.size > 1) {
+                        currentCandidateIndex = (currentCandidateIndex + 1) % endpointCandidates.size
+                        attemptsOnCurrentCandidate = 0
+                        if (openChannelForCurrentCandidate()) {
+                            onStateChanged(false, activeEndpointLabel, "Trying $activeEndpointLabel...")
+                        }
                     }
                     sendHandshakeInitiation()
                 }
             } else {
-                // Rekey every 120s or if peer went silent for 45s
                 val needRekey = (now - lastHandshakeMs >= REKEY_AFTER_MS) ||
-                    (lastInboundMs > 0L && now - lastInboundMs >= 45_000L && now - lastOutboundMs < 25_000L)
+                    (lastInboundMs > 0L && now - lastInboundMs >= 40_000L && now - lastOutboundMs < 25_000L)
                 if (needRekey) {
                     sendHandshakeInitiation()
                 } else if (now - lastOutboundMs >= KEEPALIVE_MS) {
@@ -293,11 +329,9 @@ class WireGuardTunnel(
             var ck = WireGuardCrypto.INITIAL_CHAINING_KEY
             var h = WireGuardCrypto.blake2s(WireGuardCrypto.INITIAL_HASH + params.peerPublicKey)
 
-            // e
             ck = WireGuardCrypto.kdf1(ck, ephPub)
             h = WireGuardCrypto.blake2s(h + ephPub)
 
-            // es = DH(ephPriv, peerPub)
             val dhEs = WireGuardCrypto.x25519(ephPriv, params.peerPublicKey)
             val (ck1, key1) = WireGuardCrypto.kdf2(ck, dhEs)
             ck = ck1
@@ -306,7 +340,6 @@ class WireGuardTunnel(
             val encStatic = WireGuardCrypto.aeadEncrypt(key1, zeroNonce, localPublicKey, aad = h)
             h = WireGuardCrypto.blake2s(h + encStatic)
 
-            // ss = DH(localPriv, peerPub)
             val dhSs = WireGuardCrypto.x25519(params.privateKey, params.peerPublicKey)
             val (ck2, key2) = WireGuardCrypto.kdf2(ck, dhSs)
             ck = ck2
@@ -345,7 +378,7 @@ class WireGuardTunnel(
                     ch.send(ByteBuffer.wrap(packet), ep)
                 }
                 lastOutboundMs = SystemClock.elapsedRealtime()
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
         }
     }
@@ -383,7 +416,6 @@ class WireGuardTunnel(
 
             val (txKey, rxKey) = WireGuardCrypto.kdf2(ck, ByteArray(0))
 
-            // Rotate keys gracefully
             prevRecvKey = recvKey
             prevLocalIndex = activeLocalIndex
             sendKey = txKey
@@ -394,9 +426,8 @@ class WireGuardTunnel(
             val now = SystemClock.elapsedRealtime()
             lastHandshakeMs = now
             lastInboundMs = now
-            handshakeAttemptsOnPort = 0
+            attemptsOnCurrentCandidate = 0
 
-            // Immediately send an empty keepalive packet per WireGuard spec to confirm handshake
             sendKeepalive()
             onStateChanged(true, activeEndpointLabel, "Encrypted via ${params.label}")
         }
@@ -435,7 +466,7 @@ class WireGuardTunnel(
         ) ?: return
 
         lastInboundMs = SystemClock.elapsedRealtime()
-        if (plaintext.size < 20) return // keepalive packet
+        if (plaintext.size < 20) return
 
         val version = (plaintext[0].toInt() ushr 4) and 0x0F
         if (version != 4) return
@@ -443,8 +474,8 @@ class WireGuardTunnel(
         val totalLen = ((plaintext[2].toInt() and 0xFF) shl 8) or (plaintext[3].toInt() and 0xFF)
         if (totalLen < 20 || totalLen > plaintext.size) return
 
-        // Rewrite destination IP back to Android TUN IP (10.0.0.2)
         rewriteIpv4Address(plaintext, totalLen, isSource = false, newIp = tunLocalIpBytes)
+        clampTcpSynMss(plaintext, totalLen, (params.mtu - 40).coerceIn(1160, 1380))
         onDecryptedPacket(plaintext, totalLen)
     }
 
@@ -455,7 +486,7 @@ class WireGuardTunnel(
 
         val counter = txCounter.getAndIncrement()
         val nonce = WireGuardCrypto.wireGuardNonce(counter)
-        val encrypted = WireGuardCrypto.aeadEncrypt(key, nonce, ByteArray(0))
+        val encrypted = WireGuardCrypto.aeadEncrypt(key, nonce, ByteArray(0), 0, 0)
 
         val wirePacket = ByteArray(16 + encrypted.size)
         wirePacket[0] = MSG_TRANSPORT.toByte()
@@ -471,13 +502,65 @@ class WireGuardTunnel(
                 ch.send(ByteBuffer.wrap(wirePacket), ep)
             }
             lastOutboundMs = SystemClock.elapsedRealtime()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
     }
 
     /**
-     * Fast RFC 1624 incremental IPv4 & TCP/UDP checksum update when NAT-rewriting src or dst IP.
+     * Synthesizes an ICMPv4 Type 3 Code 4 (Fragmentation Needed, Next-Hop MTU) message
+     * back to the local TUN interface so Android shrinks PMTU for oversized UDP/QUIC packets.
      */
+    private fun sendIcmpFragNeeded(origPkt: ByteArray, origLen: Int, nextHopMtu: Int) {
+        val ihl = (origPkt[0].toInt() and 0x0F) * 4
+        if (ihl < 20 || origLen < ihl) return
+        val quoteLen = min(origLen, ihl + 8)
+        val icmpLen = 8 + quoteLen
+        val totalLen = 20 + icmpLen
+        val out = ByteArray(totalLen)
+
+        out[0] = 0x45
+        out[1] = 0x00
+        out[2] = ((totalLen ushr 8) and 0xFF).toByte()
+        out[3] = (totalLen and 0xFF).toByte()
+        out[4] = 0
+        out[5] = 0
+        out[6] = 0x40
+        out[7] = 0
+        out[8] = 64
+        out[9] = 1 // ICMP
+        // Src IP = 10.0.0.1 (virtual gateway), Dst IP = orig src IP (10.0.0.2)
+        out[12] = 10; out[13] = 0; out[14] = 0; out[15] = 1
+        System.arraycopy(origPkt, 12, out, 16, 4)
+        val ipCsum = computeChecksum(out, 0, 20)
+        out[10] = ((ipCsum ushr 8) and 0xFF).toByte()
+        out[11] = (ipCsum and 0xFF).toByte()
+
+        val off = 20
+        out[off] = 3     // Destination Unreachable
+        out[off + 1] = 4 // Fragmentation Needed
+        out[off + 6] = ((nextHopMtu ushr 8) and 0xFF).toByte()
+        out[off + 7] = (nextHopMtu and 0xFF).toByte()
+        System.arraycopy(origPkt, 0, out, off + 8, quoteLen)
+        val icmpCsum = computeChecksum(out, off, icmpLen)
+        out[off + 2] = ((icmpCsum ushr 8) and 0xFF).toByte()
+        out[off + 3] = (icmpCsum and 0xFF).toByte()
+
+        onLocalIcmpFeedback(out, totalLen)
+    }
+
+    private fun computeChecksum(data: ByteArray, offset: Int, length: Int): Int {
+        var sum = 0L
+        var i = offset
+        val end = offset + length
+        while (i + 1 < end) {
+            sum += ((data[i].toInt() and 0xFF) shl 8) or (data[i + 1].toInt() and 0xFF)
+            i += 2
+        }
+        if (i < end) sum += (data[i].toInt() and 0xFF) shl 8
+        while ((sum ushr 16) != 0L) sum = (sum and 0xFFFFL) + (sum ushr 16)
+        return sum.inv().toInt() and 0xFFFF
+    }
+
     private fun rewriteIpv4Address(pkt: ByteArray, totalLen: Int, isSource: Boolean, newIp: ByteArray) {
         val ipOff = if (isSource) 12 else 16
         if (pkt[ipOff] == newIp[0] &&
@@ -520,25 +603,19 @@ class WireGuardTunnel(
         }
     }
 
-    /**
-     * Clamps TCP SYN MSS option so encrypted inner packets never exceed WireGuard MTU (1280).
-     */
     private fun clampTcpSynMss(pkt: ByteArray, totalLen: Int, maxMss: Int) {
         if ((pkt[9].toInt() and 0xFF) != 6) return
         val ihl = (pkt[0].toInt() and 0x0F) * 4
         if (totalLen < ihl + 24) return
         val flags = pkt[ihl + 13].toInt() and 0x3F
-        if ((flags and 0x02) == 0) return // Not SYN
+        if ((flags and 0x02) == 0) return
         val tcpHeaderLen = ((pkt[ihl + 12].toInt() ushr 4) and 0x0F) * 4
         val optEnd = min(totalLen, ihl + tcpHeaderLen)
         var pos = ihl + 20
         while (pos < optEnd) {
             val kind = pkt[pos].toInt() and 0xFF
             if (kind == 0) break
-            if (kind == 1) {
-                pos++
-                continue
-            }
+            if (kind == 1) { pos++; continue }
             if (pos + 1 >= optEnd) break
             val optLen = pkt[pos + 1].toInt() and 0xFF
             if (optLen < 2 || pos + optLen > optEnd) break
@@ -563,18 +640,14 @@ class WireGuardTunnel(
         var sum = (oldCsum.inv() and 0xFFFF)
         sum += (old1.inv() and 0xFFFF) + new1
         sum += (old2.inv() and 0xFFFF) + new2
-        while ((sum ushr 16) != 0) {
-            sum = (sum and 0xFFFF) + (sum ushr 16)
-        }
+        while ((sum ushr 16) != 0) sum = (sum and 0xFFFF) + (sum ushr 16)
         return sum.inv() and 0xFFFF
     }
 
     private fun incrementalChecksumUpdateWord(oldCsum: Int, oldW: Int, newW: Int): Int {
         var sum = (oldCsum.inv() and 0xFFFF)
         sum += (oldW.inv() and 0xFFFF) + newW
-        while ((sum ushr 16) != 0) {
-            sum = (sum and 0xFFFF) + (sum ushr 16)
-        }
+        while ((sum ushr 16) != 0) sum = (sum and 0xFFFF) + (sum ushr 16)
         return sum.inv() and 0xFFFF
     }
 }
@@ -584,7 +657,7 @@ fun decodeWarpClientIdReserved(clientIdBase64: String): ByteArray {
     return try {
         val raw = Base64.decode(clientIdBase64.trim(), Base64.DEFAULT)
         if (raw.size >= 3) byteArrayOf(raw[0], raw[1], raw[2]) else byteArrayOf(0, 0, 0)
-    } catch (_: Exception) {
+    } catch (_: Throwable) {
         byteArrayOf(0, 0, 0)
     }
 }

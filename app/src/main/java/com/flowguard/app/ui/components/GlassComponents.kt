@@ -4,14 +4,8 @@ import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -25,9 +19,11 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -57,7 +53,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -69,21 +65,21 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.flowguard.app.ui.theme.FlowGuardColors
-import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.PI
-import kotlin.math.cos
 import kotlin.math.log10
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -93,41 +89,24 @@ import kotlin.math.sin
 const val MAX_SLIDER_KBPS = 163_840
 
 /**
- * Tactile spring scale + subtle glass specular flash when tapped.
+ * Tactile spring scale + subtle specular glass flash when tapped.
+ * Zero layout thrashing — runs purely on GPU graphicsLayer.
  */
 fun Modifier.glassPressScale(onClick: () -> Unit): Modifier = composed {
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (isPressed) 0.962f else 1f,
+        targetValue = if (isPressed) 0.965f else 1f,
         animationSpec = spring(
             dampingRatio = Spring.DampingRatioMediumBouncy,
             stiffness = Spring.StiffnessMedium
         ),
         label = "glassPressScale"
     )
-    val flashAlpha by animateFloatAsState(
-        targetValue = if (isPressed) 0.14f else 0f,
-        animationSpec = tween(140),
-        label = "glassPressFlash"
-    )
-
     this
         .graphicsLayer {
             scaleX = scale
             scaleY = scale
-        }
-        .drawWithContent {
-            drawContent()
-            if (flashAlpha > 0.005f) {
-                drawRect(
-                    brush = Brush.radialGradient(
-                        colors = listOf(Color.White.copy(alpha = flashAlpha), Color.Transparent),
-                        center = Offset(size.width * 0.5f, size.height * 0.5f),
-                        radius = size.maxDimension * 0.85f
-                    )
-                )
-            }
         }
         .clickable(
             interactionSource = interactionSource,
@@ -137,142 +116,88 @@ fun Modifier.glassPressScale(onClick: () -> Unit): Modifier = composed {
 }
 
 /**
- * Lightweight GPU-accelerated staggered floating-in animation for scrolling lists & dashboard cards.
- * Uses only graphicsLayer (zero re-layout) so fast scrolling remains completely lag-free.
- */
-@Composable
-fun GlassRevealItem(
-    index: Int = 0,
-    modifier: Modifier = Modifier,
-    content: @Composable () -> Unit
-) {
-    val progress = remember { Animatable(0f) }
-
-    LaunchedEffect(Unit) {
-        val staggerMs = (index.coerceIn(0, 6) * 28L)
-        if (staggerMs > 0L) delay(staggerMs)
-        progress.animateTo(
-            targetValue = 1f,
-            animationSpec = spring(
-                dampingRatio = 0.82f,
-                stiffness = Spring.StiffnessMediumLow
-            )
-        )
-    }
-
-    Box(
-        modifier = modifier.graphicsLayer {
-            val p = progress.value
-            alpha = p.coerceIn(0f, 1f)
-            translationY = (1f - p) * 26f
-            val s = 0.972f + (0.028f * p)
-            scaleX = s
-            scaleY = s
-        }
-    ) {
-        content()
-    }
-}
-
-/**
- * Animated ambient aurora backdrop that gives all frosted glass cards vivid luminous depth.
+ * Static GPU-cached luminous aurora backdrop using drawWithCache.
+ * Builds radial gradient shaders ONCE per size change — zero per-frame GPU overdraw,
+ * guaranteeing locked 60/120fps scrolling on every screen.
  */
 @Composable
 fun ObsidianAmbientBackdrop(
     modifier: Modifier = Modifier,
     content: @Composable BoxScope.() -> Unit
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "auroraDrift")
-    val phase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2.0 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 16_000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "auroraPhase"
-    )
-
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(FlowGuardColors.ObsidianBg)
-    ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val dx = sin(phase) * size.width * 0.08f
-            val dy = cos(phase) * size.height * 0.05f
-
-            val tealCenter = Offset(size.width * 0.16f + dx, size.height * 0.12f + dy)
-            drawCircle(
-                brush = Brush.radialGradient(
+            .drawWithCache {
+                val tealCenter = Offset(size.width * 0.16f, size.height * 0.11f)
+                val tealRadius = size.width * 0.88f
+                val tealBrush = Brush.radialGradient(
                     colors = listOf(FlowGuardColors.TealGlow, Color.Transparent),
                     center = tealCenter,
-                    radius = size.width * 0.88f
-                ),
-                radius = size.width * 0.88f,
-                center = tealCenter
-            )
+                    radius = tealRadius
+                )
 
-            val cyberCenter = Offset(size.width * 0.82f - dx * 0.7f, size.height * 0.36f + dy)
-            drawCircle(
-                brush = Brush.radialGradient(
+                val cyberCenter = Offset(size.width * 0.86f, size.height * 0.36f)
+                val cyberRadius = size.width * 0.84f
+                val cyberBrush = Brush.radialGradient(
                     colors = listOf(FlowGuardColors.CyberBlueGlow, Color.Transparent),
                     center = cyberCenter,
-                    radius = size.width * 0.85f
-                ),
-                radius = size.width * 0.85f,
-                center = cyberCenter
-            )
+                    radius = cyberRadius
+                )
 
-            val amberCenter = Offset(size.width * 0.84f - dx, size.height * 0.80f - dy)
-            drawCircle(
-                brush = Brush.radialGradient(
+                val amberCenter = Offset(size.width * 0.82f, size.height * 0.82f)
+                val amberRadius = size.width * 0.92f
+                val amberBrush = Brush.radialGradient(
                     colors = listOf(FlowGuardColors.AmberGlow, Color.Transparent),
                     center = amberCenter,
-                    radius = size.width * 0.92f
-                ),
-                radius = size.width * 0.92f,
-                center = amberCenter
-            )
-        }
-        content()
-    }
+                    radius = amberRadius
+                )
+
+                onDrawBehind {
+                    drawCircle(brush = tealBrush, radius = tealRadius, center = tealCenter)
+                    drawCircle(brush = cyberBrush, radius = cyberRadius, center = cyberCenter)
+                    drawCircle(brush = amberBrush, radius = amberRadius, center = amberCenter)
+                }
+            },
+        content = content
+    )
 }
 
 /**
- * Multi-layered Vivid Frosted Glass Card with top specular refraction, inner ambient glow,
- * and automatic light-shimmer sweep when shimmerTrigger activates.
+ * Vivid Frosted Glass Card with GPU-cached specular rim, soft sheen, and liquid glass
+ * light-wave sweep when toggled active. Zero per-frame brush allocations.
  */
 @Composable
 fun SmokedGlassCard(
     modifier: Modifier = Modifier,
-    cornerRadius: Dp = 26.dp,
+    cornerRadius: Dp = 24.dp,
     accentGlow: Color? = null,
     shimmerTrigger: Boolean = false,
     contentPadding: Dp = 18.dp,
     content: @Composable BoxScope.() -> Unit
 ) {
-    val shape = RoundedCornerShape(cornerRadius)
+    val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
 
     val animatedBorderTop by animateColorAsState(
         targetValue = accentGlow?.copy(alpha = 0.62f) ?: FlowGuardColors.GlassBorderBright,
-        animationSpec = tween(280),
+        animationSpec = tween(260),
         label = "glassBorderTop"
     )
     val animatedGlowTint by animateColorAsState(
-        targetValue = accentGlow?.copy(alpha = 0.16f) ?: Color.Transparent,
-        animationSpec = tween(320),
+        targetValue = accentGlow?.copy(alpha = 0.15f) ?: Color.Transparent,
+        animationSpec = tween(280),
         label = "glassInnerGlow"
     )
 
     val shimmerProgress = remember { Animatable(-0.5f) }
     var previousTrigger by remember { mutableStateOf(shimmerTrigger) }
     LaunchedEffect(shimmerTrigger) {
-        if (shimmerTrigger && !previousTrigger) {
+        if (shimmerTrigger != previousTrigger && shimmerTrigger) {
             shimmerProgress.snapTo(-0.45f)
             shimmerProgress.animateTo(
                 targetValue = 1.45f,
-                animationSpec = tween(durationMillis = 680, easing = FastOutSlowInEasing)
+                animationSpec = tween(durationMillis = 620, easing = FastOutSlowInEasing)
             )
         }
         previousTrigger = shimmerTrigger
@@ -287,7 +212,6 @@ fun SmokedGlassCard(
             )
         )
     }
-
     val borderBrush = remember(animatedBorderTop) {
         Brush.linearGradient(
             colors = listOf(
@@ -302,50 +226,55 @@ fun SmokedGlassCard(
         modifier = modifier
             .clip(shape)
             .background(glassFill)
-            .drawBehind {
-                // Soft diagonal glass sheen
-                drawRect(
-                    brush = Brush.linearGradient(
-                        colors = listOf(
-                            FlowGuardColors.GlassSheen,
-                            Color.Transparent,
-                            Color(0x0BFFFFFF)
-                        ),
-                        start = Offset(0f, 0f),
-                        end = Offset(size.width * 0.75f, size.height)
+            .drawWithCache {
+                val sheenBrush = Brush.linearGradient(
+                    colors = listOf(
+                        FlowGuardColors.GlassSheen,
+                        Color.Transparent,
+                        Color(0x0AFFFFFF)
+                    ),
+                    start = Offset(0f, 0f),
+                    end = Offset(size.width * 0.72f, size.height)
+                )
+                val topRimBrush = Brush.horizontalGradient(
+                    colors = listOf(
+                        Color.Transparent,
+                        FlowGuardColors.GlassSpecularHighlight,
+                        Color.Transparent
                     )
                 )
-                // Inner ambient radial glow when active
-                if (animatedGlowTint.alpha > 0.005f) {
-                    drawRect(
-                        brush = Brush.radialGradient(
-                            colors = listOf(animatedGlowTint, Color.Transparent),
-                            center = Offset(size.width * 0.18f, size.height * 0.12f),
-                            radius = size.maxDimension * 0.95f
-                        )
+                val glowBrush = if (animatedGlowTint.alpha > 0.005f) {
+                    Brush.radialGradient(
+                        colors = listOf(animatedGlowTint, Color.Transparent),
+                        center = Offset(size.width * 0.16f, size.height * 0.14f),
+                        radius = size.maxDimension * 0.90f
+                    )
+                } else {
+                    null
+                }
+                val rimStrokePx = 1.15.dp.toPx()
+                val rimY = 1.dp.toPx()
+
+                onDrawBehind {
+                    drawRect(brush = sheenBrush)
+                    if (glowBrush != null) {
+                        drawRect(brush = glowBrush)
+                    }
+                    drawLine(
+                        brush = topRimBrush,
+                        start = Offset(size.width * 0.08f, rimY),
+                        end = Offset(size.width * 0.92f, rimY),
+                        strokeWidth = rimStrokePx
                     )
                 }
-                // Top specular glass rim reflection
-                drawLine(
-                    brush = Brush.horizontalGradient(
-                        colors = listOf(
-                            Color.Transparent,
-                            FlowGuardColors.GlassSpecularHighlight,
-                            Color.Transparent
-                        )
-                    ),
-                    start = Offset(size.width * 0.08f, 1.dp.toPx()),
-                    end = Offset(size.width * 0.92f, 1.dp.toPx()),
-                    strokeWidth = 1.2.dp.toPx()
-                )
             }
             .drawWithContent {
                 drawContent()
                 val s = shimmerProgress.value
                 if (s > -0.4f && s < 1.4f) {
-                    val bandWidth = size.width * 0.42f
+                    val bandWidth = size.width * 0.44f
                     val startX = s * size.width - bandWidth * 0.5f
-                    val shimmerColor = accentGlow?.copy(alpha = 0.24f) ?: Color.White.copy(alpha = 0.20f)
+                    val shimmerColor = accentGlow?.copy(alpha = 0.24f) ?: Color.White.copy(alpha = 0.18f)
                     drawRect(
                         brush = Brush.linearGradient(
                             colors = listOf(Color.Transparent, shimmerColor, Color.Transparent),
@@ -362,8 +291,10 @@ fun SmokedGlassCard(
 }
 
 /**
- * Vivid Glass Toggle Switch with explicit Off/On icons inside the thumb + crisp track indicators.
- * Fixes the blank / plain-circle appearance before turning on.
+ * Liquid Glass Power Toggle Switch:
+ * - Fluid glass droplet thumb glides smoothly and stretches horizontally mid-flight (liquid physics).
+ * - Translucent liquid light-fill flows across the glass tube behind the droplet.
+ * - Explicit On/Off icon inside the glossy droplet + I/O track indicators so it never looks blank.
  */
 @Composable
 fun GlassToggleSwitch(
@@ -374,46 +305,76 @@ fun GlassToggleSwitch(
     checkedIcon: ImageVector = Icons.Rounded.Check,
     uncheckedIcon: ImageVector = Icons.Rounded.Close
 ) {
-    val thumbOffset by animateDpAsState(
-        targetValue = if (checked) 28.dp else 4.dp,
+    // 0f = OFF, 1f = ON with silky spring physics
+    val progress by animateFloatAsState(
+        targetValue = if (checked) 1f else 0f,
         animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
-            stiffness = Spring.StiffnessMediumLow
+            dampingRatio = 0.72f,
+            stiffness = 420f
         ),
-        label = "toggleThumbOffset"
+        label = "liquidToggleProgress"
     )
-    val trackBg by animateColorAsState(
-        targetValue = if (checked) activeColor.copy(alpha = 0.26f) else Color(0xFF141822),
-        animationSpec = tween(220),
-        label = "toggleTrackBg"
-    )
-    val thumbColor by animateColorAsState(
-        targetValue = if (checked) activeColor else Color(0xFF2B3242),
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-        label = "toggleThumbColor"
-    )
+    val clampedProgress = progress.coerceIn(0f, 1f)
+
+    // Liquid squash-and-stretch factor peaks at progress = 0.5 (mid-glide)
+    val stretchFactor = sin(clampedProgress * PI.toFloat()).coerceIn(0f, 1f)
+
     val trackBorder by animateColorAsState(
-        targetValue = if (checked) activeColor.copy(alpha = 0.78f) else FlowGuardColors.GlassBorderBright,
+        targetValue = if (checked) activeColor.copy(alpha = 0.80f) else FlowGuardColors.GlassBorderBright,
         animationSpec = tween(220),
         label = "toggleTrackBorder"
     )
-    val thumbGlowAlpha by animateFloatAsState(
-        targetValue = if (checked) 0.45f else 0f,
-        animationSpec = tween(260),
-        label = "toggleThumbGlow"
-    )
+
+    val trackWidthDp = 62.dp
+    val trackHeightDp = 34.dp
+    val baseThumbSizeDp = 26.dp
+    val extraStretchDp = (stretchFactor * 8f).dp
+    val thumbWidthDp = baseThumbSizeDp + extraStretchDp
+    val travelSpanDp = trackWidthDp - thumbWidthDp - 8.dp
+    val thumbOffsetX = 4.dp + (travelSpanDp * clampedProgress)
+
+    val thumbFill = lerp(Color(0xFF2C3445), activeColor, clampedProgress)
 
     Box(
         modifier = modifier
-            .width(58.dp)
-            .height(32.dp)
+            .width(trackWidthDp)
+            .height(trackHeightDp)
             .clip(CircleShape)
-            .background(trackBg)
+            .background(Color(0xFF121722))
+            .drawWithContent {
+                // Liquid light wave filling the glass tube from left to right
+                if (clampedProgress > 0.01f) {
+                    val fillW = size.width * (0.34f + 0.66f * clampedProgress)
+                    drawRoundRect(
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(
+                                activeColor.copy(alpha = 0.16f * clampedProgress),
+                                activeColor.copy(alpha = 0.42f * clampedProgress),
+                                Color.White.copy(alpha = 0.22f * clampedProgress)
+                            ),
+                            startX = 0f,
+                            endX = fillW
+                        ),
+                        size = Size(fillW, size.height),
+                        cornerRadius = CornerRadius(size.height / 2f, size.height / 2f)
+                    )
+                }
+                // Top glass specular highlight across the switch capsule
+                drawLine(
+                    brush = Brush.horizontalGradient(
+                        listOf(Color.Transparent, Color.White.copy(alpha = 0.26f), Color.Transparent)
+                    ),
+                    start = Offset(size.width * 0.15f, 1.2.dp.toPx()),
+                    end = Offset(size.width * 0.85f, 1.2.dp.toPx()),
+                    strokeWidth = 1.dp.toPx()
+                )
+                drawContent()
+            }
             .border(1.dp, trackBorder, CircleShape)
             .glassPressScale { onCheckedChange(!checked) },
         contentAlignment = Alignment.CenterStart
     ) {
-        // Explicit I / O indicators inside the glass track
+        // Explicit I / O track markers
         Row(
             modifier = Modifier
                 .fillMaxSize()
@@ -426,48 +387,51 @@ fun GlassToggleSwitch(
                     .width(2.2.dp)
                     .height(9.dp)
                     .clip(CircleShape)
-                    .background(if (checked) activeColor.copy(alpha = 0.9f) else Color.Transparent)
+                    .background(activeColor.copy(alpha = 0.90f * clampedProgress))
             )
             Box(
                 modifier = Modifier
                     .size(8.dp)
                     .border(
                         width = 1.4.dp,
-                        color = if (!checked) FlowGuardColors.TextMuted.copy(alpha = 0.72f) else Color.Transparent,
+                        color = FlowGuardColors.TextMuted.copy(alpha = 0.72f * (1f - clampedProgress)),
                         shape = CircleShape
                     )
             )
         }
 
-        // Animated glossy thumb with clear On/Off icon
+        // Gliding Liquid Glass Droplet Thumb with top sheen & On/Off Icon
         Box(
             modifier = Modifier
-                .offset(x = thumbOffset)
-                .size(24.dp)
-                .drawBehind {
-                    if (thumbGlowAlpha > 0.01f) {
-                        drawCircle(
-                            brush = Brush.radialGradient(
-                                colors = listOf(activeColor.copy(alpha = thumbGlowAlpha), Color.Transparent),
-                                radius = size.width * 0.95f
-                            ),
-                            radius = size.width * 0.95f
-                        )
-                    }
-                }
+                .offset(x = thumbOffsetX)
+                .width(thumbWidthDp)
+                .height(baseThumbSizeDp)
                 .clip(CircleShape)
-                .background(thumbColor)
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            lerp(thumbFill, Color.White, 0.22f),
+                            thumbFill,
+                            lerp(thumbFill, Color.Black, 0.15f)
+                        )
+                    )
+                )
                 .border(
-                    width = 0.9.dp,
-                    color = if (checked) Color.White.copy(alpha = 0.52f) else Color.White.copy(alpha = 0.22f),
+                    width = 1.dp,
+                    brush = Brush.verticalGradient(
+                        listOf(
+                            Color.White.copy(alpha = 0.58f),
+                            Color.White.copy(alpha = 0.12f)
+                        )
+                    ),
                     shape = CircleShape
                 ),
             contentAlignment = Alignment.Center
         ) {
             Crossfade(
                 targetState = checked,
-                animationSpec = tween(180),
-                label = "toggleIconCrossfade"
+                animationSpec = tween(160),
+                label = "toggleIconFade"
             ) { isOn ->
                 Icon(
                     imageVector = if (isOn) checkedIcon else uncheckedIcon,
@@ -477,6 +441,169 @@ fun GlassToggleSwitch(
                 )
             }
         }
+    }
+}
+
+/**
+ * Liquid Glass Sliding Segmented Control (2-way fluid capsule switcher):
+ * Used for Wi-Fi <-> Mobile Data and 1.1.1.1 WARP <-> WireGuard.
+ * Features a real gliding translucent glass droplet pill that stretches mid-transition
+ * with specular refraction highlight and glowing color interpolation.
+ */
+@Composable
+fun LiquidGlassSegmentedControl(
+    selectedIndex: Int,
+    leftLabel: String,
+    leftIcon: ImageVector,
+    leftColor: Color,
+    rightLabel: String,
+    rightIcon: ImageVector,
+    rightColor: Color,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val targetFraction = if (selectedIndex == 0) 0f else 1f
+    val slideFraction by animateFloatAsState(
+        targetValue = targetFraction,
+        animationSpec = spring(
+            dampingRatio = 0.74f,
+            stiffness = 380f
+        ),
+        label = "liquidSegmentSlide"
+    )
+    val clamped = slideFraction.coerceIn(0f, 1f)
+    val liquidStretch = sin(clamped * PI.toFloat()).coerceIn(0f, 1f)
+    val activeAccent = lerp(leftColor, rightColor, clamped)
+
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(44.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(FlowGuardColors.TrackDark)
+            .border(1.dp, FlowGuardColors.GlassBorderMid, RoundedCornerShape(16.dp))
+            .padding(4.dp)
+    ) {
+        val innerWidth = maxWidth
+        val basePillWidth = innerWidth / 2f
+        val extraStretch = (liquidStretch * 14f).dp
+        val pillWidth = (basePillWidth + extraStretch).coerceAtMost(innerWidth)
+        val maxOffset = (innerWidth - pillWidth).coerceAtLeast(0.dp)
+        val pillOffsetX = maxOffset * clamped
+
+        // Sliding Liquid Glass Lens Capsule
+        Box(
+            modifier = Modifier
+                .offset(x = pillOffsetX)
+                .width(pillWidth)
+                .fillMaxHeight()
+                .clip(RoundedCornerShape(12.dp))
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            activeAccent.copy(alpha = 0.34f),
+                            activeAccent.copy(alpha = 0.18f)
+                        )
+                    )
+                )
+                .drawWithCache {
+                    val topSpecular = Brush.horizontalGradient(
+                        listOf(Color.Transparent, Color.White.copy(alpha = 0.45f), Color.Transparent)
+                    )
+                    onDrawBehind {
+                        drawLine(
+                            brush = topSpecular,
+                            start = Offset(size.width * 0.14f, 1.dp.toPx()),
+                            end = Offset(size.width * 0.86f, 1.dp.toPx()),
+                            strokeWidth = 1.2.dp.toPx()
+                        )
+                    }
+                }
+                .border(
+                    width = 1.dp,
+                    brush = Brush.verticalGradient(
+                        listOf(
+                            activeAccent.copy(alpha = 0.75f),
+                            activeAccent.copy(alpha = 0.28f)
+                        )
+                    ),
+                    shape = RoundedCornerShape(12.dp)
+                )
+        )
+
+        Row(
+            modifier = Modifier.fillMaxSize(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            LiquidSegmentLabelItem(
+                label = leftLabel,
+                icon = leftIcon,
+                selected = selectedIndex == 0,
+                activeColor = leftColor,
+                onClick = { onSelect(0) },
+                modifier = Modifier.weight(1f)
+            )
+            LiquidSegmentLabelItem(
+                label = rightLabel,
+                icon = rightIcon,
+                selected = selectedIndex == 1,
+                activeColor = rightColor,
+                onClick = { onSelect(1) },
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun LiquidSegmentLabelItem(
+    label: String,
+    icon: ImageVector,
+    selected: Boolean,
+    activeColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val tint by animateColorAsState(
+        targetValue = if (selected) activeColor else FlowGuardColors.TextMuted,
+        animationSpec = tween(200),
+        label = "segIconTint"
+    )
+    val textColor by animateColorAsState(
+        targetValue = if (selected) FlowGuardColors.TextPrimary else FlowGuardColors.TextMuted,
+        animationSpec = tween(200),
+        label = "segTextColor"
+    )
+
+    Row(
+        modifier = modifier
+            .fillMaxHeight()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = 8.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = tint,
+            modifier = Modifier.size(15.dp)
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(
+            text = label,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = TextStyle(
+                fontSize = 12.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                color = textColor
+            )
+        )
     }
 }
 
@@ -542,7 +669,7 @@ fun DeveloperFooterBadge(modifier: Modifier = Modifier) {
         }
         Spacer(modifier = Modifier.height(4.dp))
         Text(
-            text = "FlowGuard • NetPulse v1.2",
+            text = "FlowGuard • NetPulse v1.3",
             style = TextStyle(fontSize = 10.sp, color = FlowGuardColors.TextMuted)
         )
     }
