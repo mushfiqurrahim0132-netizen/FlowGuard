@@ -3,6 +3,7 @@ package com.flowguard.app.vpn
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
@@ -36,6 +37,7 @@ class PacketRouter(
     private val tunFd: ParcelFileDescriptor,
     private val protectSocket: (Socket) -> Boolean,
     private val protectDatagram: (DatagramSocket) -> Boolean,
+    private val getActiveNetwork: () -> Network? = { null },
     private val onStatsSample: (
         dlBps: Long,
         ulBps: Long,
@@ -52,7 +54,9 @@ class PacketRouter(
         private const val READ_BUFFER_SIZE = 32768
         private const val MAX_TCP_PAYLOAD = 1240
         private const val MAX_TCP_READ_BURST = 8
-        private const val STATS_INTERVAL_MS = 500L
+        private const val MAX_TCP_WINDOW = 65535
+        private const val STATS_TICK_MS = 250L
+        private const val CLEANUP_INTERVAL_MS = 2_000L
         private const val SESSION_IDLE_TIMEOUT_MS = 60_000L
         private const val CLOSING_TIMEOUT_MS = 4_000L
         private const val PROTOCOL_ICMP = 1
@@ -76,7 +80,6 @@ class PacketRouter(
 
         @Synchronized
         fun updateLimitKbps(kbps: Int) {
-            // Binary scaling matches UI: 8192 Kbps = 1024 KB/s = 1 MB/s = 1,048,576 B/s
             val newBps = if (kbps <= 0) 0L else (kbps.toLong() * 1024L) / 8L
             if (newBps == bytesPerSec) return
             bytesPerSec = newBps
@@ -228,6 +231,7 @@ class PacketRouter(
         var lastActiveMs: Long,
         var selKey: SelectionKey? = null,
         val pendingWrites: ArrayDeque<ByteBuffer> = ArrayDeque(),
+        var pendingWriteBytes: Int = 0,
         var remoteFinSent: Boolean = false,
         var localFinReceived: Boolean = false,
         var pausedUntilNs: Long = 0L
@@ -268,7 +272,6 @@ class PacketRouter(
     @Volatile
     private var appRules: Map<String, AppRule> = emptyMap()
 
-    // Independent WireGuard / 1.1.1.1 WARP Tunnel
     @Volatile
     private var wireGuardTunnel: WireGuardTunnel? = null
     @Volatile
@@ -289,13 +292,14 @@ class PacketRouter(
     private val ipIdentification = AtomicInteger(1)
 
     private val tunReadArray = ByteArray(READ_BUFFER_SIZE)
-    private val selectorReadBuffer = ByteBuffer.allocate(MTU)
-    private val txPacketArray = ByteArray(MTU + 64)
+    private val selectorReadBuffer = ByteBuffer.allocate(MTU + 64)
+    private val txPacketArray = ByteArray(MTU + 128)
 
     @Volatile
     private var selector: Selector? = null
     private var readerThread: Thread? = null
     private var selectorThread: Thread? = null
+    private var statsThread: Thread? = null
 
     fun setShaperActive(active: Boolean) {
         shaperActive = active
@@ -318,6 +322,7 @@ class PacketRouter(
                 params = params,
                 tunLocalIpBytes = TUN_LOCAL_IPV4_BYTES,
                 protectDatagram = protectDatagram,
+                getActiveNetwork = getActiveNetwork,
                 onStateChanged = onStateChanged,
                 onDecryptedPacket = { pkt, len -> handleDecryptedWireGuardPacket(pkt, len) },
                 onLocalIcmpFeedback = { icmpPkt, len ->
@@ -401,6 +406,13 @@ class PacketRouter(
             priority = Thread.MAX_PRIORITY
             start()
         }
+
+        statsThread = Thread({
+            runStatsLoop()
+        }, "FlowGuard-Stats").apply {
+            priority = Thread.NORM_PRIORITY
+            start()
+        }
     }
 
     fun stop() {
@@ -411,10 +423,85 @@ class PacketRouter(
         try { tunOutput.close() } catch (_: Exception) {}
         readerThread?.interrupt()
         selectorThread?.interrupt()
+        statsThread?.interrupt()
         try { readerThread?.join(500) } catch (_: Exception) {}
         try { selectorThread?.join(500) } catch (_: Exception) {}
+        try { statsThread?.join(300) } catch (_: Exception) {}
         readerThread = null
         selectorThread = null
+        statsThread = null
+    }
+
+    /**
+     * Dedicated 250ms high-precision speed sampler using exact nanosecond deltas
+     * and a responsive 500ms sliding window (2 x 250ms slices).
+     * Eliminates upload lag, selector-sleep jitter, and delayed drop-to-zero.
+     */
+    private fun runStatsLoop() {
+        var prevTimeNs = SystemClock.elapsedRealtimeNanos()
+        var prevRx = totalRxBytes.get()
+        var prevTx = totalTxBytes.get()
+
+        var prevSliceRx = 0L
+        var prevSliceTx = 0L
+        var prevSliceDtNs = STATS_TICK_MS * 1_000_000L
+
+        while (running.get()) {
+            try {
+                Thread.sleep(STATS_TICK_MS)
+            } catch (_: InterruptedException) {
+                if (!running.get()) break
+            }
+            if (!running.get()) break
+
+            val nowNs = SystemClock.elapsedRealtimeNanos()
+            val dtNs = (nowNs - prevTimeNs).coerceAtLeast(1_000_000L)
+            val curRx = totalRxBytes.get()
+            val curTx = totalTxBytes.get()
+
+            val sliceRx = (curRx - prevRx).coerceAtLeast(0L)
+            val sliceTx = (curTx - prevTx).coerceAtLeast(0L)
+
+            val dlBps = computeResponsiveRate(sliceRx, prevSliceRx, dtNs, prevSliceDtNs)
+            val ulBps = computeResponsiveRate(sliceTx, prevSliceTx, dtNs, prevSliceDtNs)
+
+            try {
+                onStatsSample(
+                    dlBps,
+                    ulBps,
+                    curRx,
+                    curTx,
+                    sliceRx,
+                    sliceTx,
+                    droppedIpv6Count.get()
+                )
+            } catch (_: Throwable) {
+            }
+
+            prevTimeNs = nowNs
+            prevRx = curRx
+            prevTx = curTx
+            prevSliceRx = sliceRx
+            prevSliceTx = sliceTx
+            prevSliceDtNs = dtNs
+        }
+    }
+
+    private fun computeResponsiveRate(
+        curSliceBytes: Long,
+        prevSliceBytes: Long,
+        curDtNs: Long,
+        prevDtNs: Long
+    ): Long {
+        if (curSliceBytes == 0L && prevSliceBytes == 0L) return 0L
+        // Instant jump to real rate on the very first active 250ms slice (zero ramp-up delay)
+        if (prevSliceBytes == 0L && curSliceBytes > 0L) {
+            return ((curSliceBytes.toDouble() * 1_000_000_000.0) / curDtNs.toDouble()).toLong()
+        }
+        // Smooth 500ms rolling average across both slices while active
+        val combinedBytes = curSliceBytes + prevSliceBytes
+        val combinedNs = (curDtNs + prevDtNs).coerceAtLeast(1_000_000L)
+        return ((combinedBytes.toDouble() * 1_000_000_000.0) / combinedNs.toDouble()).toLong()
     }
 
     private fun runTunReaderLoop() {
@@ -480,7 +567,6 @@ class PacketRouter(
             rule = if (pkgName != null) appRules[pkgName] else null
         }
 
-        // Per-app firewall enforcement (only when Traffic Shaper is active)
         if (isRuleBlockedOnCurrentNetwork(rule)) {
             if (protocol == PROTOCOL_TCP && totalLen >= ihl + 20) {
                 val tcpHeaderLen = ((pkt[ihl + 12].toInt() ushr 4) and 0x0F) * 4
@@ -515,11 +601,12 @@ class PacketRouter(
                 val payloadLen = computeTransportPayloadLength(pkt, ihl, totalLen, protocol)
                 if (payloadLen > 0) {
                     paceUpload(payloadLen, rule)
+                }
+                // Count TX bytes ONLY when actually transmitted into the WireGuard UDP socket!
+                if (wg.sendIpv4Packet(pkt, totalLen) && payloadLen > 0) {
                     totalTxBytes.addAndGet(payloadLen.toLong())
                 }
-                wg.sendIpv4Packet(pkt, totalLen)
             }
-            // While encryption is enabled and handshake is finishing, drop unencrypted packets to prevent ISP leaks
             return
         }
 
@@ -555,7 +642,6 @@ class PacketRouter(
 
             if (payloadLen > 0) {
                 paceUpload(payloadLen, rule)
-                totalTxBytes.addAndGet(payloadLen.toLong())
             }
 
             val payload = if (payloadLen > 0) {
@@ -564,6 +650,8 @@ class PacketRouter(
                 ByteArray(0)
             }
 
+            // NOTE: totalTxBytes is incremented in flushTcpPendingWrites() when SocketChannel.write()
+            // actually transmits the bytes onto the wire (eliminates retransmission & bufferbloat errors!)
             commandQueue.add(
                 PendingCommand.TcpUpstreamWrite(
                     key = key,
@@ -581,7 +669,6 @@ class PacketRouter(
             if (payloadLen <= 0) return
 
             paceUpload(payloadLen, rule)
-            totalTxBytes.addAndGet(payloadLen.toLong())
 
             val payload = pkt.copyOfRange(payloadOffset, payloadOffset + payloadLen)
             commandQueue.add(
@@ -598,10 +685,6 @@ class PacketRouter(
         }
     }
 
-    /**
-     * Inbound decrypted IPv4 packet arriving from 1.1.1.1 WARP / WireGuard.
-     * Applies per-app blocking & Per-App Override download shaping seamlessly if Traffic Shaper is ON.
-     */
     private fun handleDecryptedWireGuardPacket(pkt: ByteArray, length: Int) {
         val ihl = (pkt[0].toInt() and 0x0F) * 4
         if (ihl < 20 || length < ihl) return
@@ -647,8 +730,6 @@ class PacketRouter(
 
     /**
      * Per-App Limit Priority (Override Fix) for Upload:
-     * When a specific app has its own uploadLimitKbps > 0, it completely bypasses globalUlBucket
-     * so a higher custom cap (e.g. 8 MB/s) is NOT capped by a lower global cap (e.g. 3 MB/s).
      */
     private fun paceUpload(bytes: Int, rule: AppRule?) {
         if (!shaperActive || bytes <= 0) return
@@ -664,13 +745,10 @@ class PacketRouter(
         }
 
         if (waitNs > 0L) {
-            sleepNanos(waitNs)
+            sleepNanos(min(waitNs, 25_000_000L))
         }
     }
 
-    /**
-     * Per-App Limit Priority (Override Fix) for WireGuard Download:
-     */
     private fun paceDownloadForWireGuard(bytes: Int, rule: AppRule?) {
         if (!shaperActive || bytes <= 0) return
         if (rule?.isExempt == true) return
@@ -699,15 +777,13 @@ class PacketRouter(
     }
 
     private fun runSelectorLoop(sel: Selector) {
-        var lastStatsMs = SystemClock.elapsedRealtime()
-        var lastStatsRx = 0L
-        var lastStatsTx = 0L
+        var lastCleanupMs = SystemClock.elapsedRealtime()
 
         while (running.get()) {
             drainCommands(sel)
 
             val nowNs = SystemClock.elapsedRealtimeNanos()
-            var nextWakeMs = STATS_INTERVAL_MS
+            var nextWakeMs = 250L
 
             for (session in tcpSessions.values) {
                 if (session.pausedUntilNs > 0L) {
@@ -760,30 +836,9 @@ class PacketRouter(
             }
 
             val tickMs = SystemClock.elapsedRealtime()
-            val elapsedStatsMs = tickMs - lastStatsMs
-            if (elapsedStatsMs >= STATS_INTERVAL_MS) {
+            if (tickMs - lastCleanupMs >= CLEANUP_INTERVAL_MS) {
                 cleanupIdleSessions(tickMs)
-
-                val curRx = totalRxBytes.get()
-                val curTx = totalTxBytes.get()
-                val deltaRx = (curRx - lastStatsRx).coerceAtLeast(0L)
-                val deltaTx = (curTx - lastStatsTx).coerceAtLeast(0L)
-                val dlBps = (deltaRx * 1000L) / elapsedStatsMs
-                val ulBps = (deltaTx * 1000L) / elapsedStatsMs
-
-                onStatsSample(
-                    dlBps,
-                    ulBps,
-                    curRx,
-                    curTx,
-                    deltaRx,
-                    deltaTx,
-                    droppedIpv6Count.get()
-                )
-
-                lastStatsMs = tickMs
-                lastStatsRx = curRx
-                lastStatsTx = curTx
+                lastCleanupMs = tickMs
             }
         }
 
@@ -802,6 +857,10 @@ class PacketRouter(
                 PendingCommand.ResumePausedSessions -> resumeAllPausedSessions()
             }
         }
+    }
+
+    private fun advertisedWindow(session: TcpSession): Int {
+        return (MAX_TCP_WINDOW - session.pendingWriteBytes).coerceIn(0, MAX_TCP_WINDOW)
     }
 
     private fun processOpenTcp(sel: Selector, cmd: PendingCommand.OpenTcp) {
@@ -850,6 +909,7 @@ class PacketRouter(
                     seq = session.ourSeq,
                     ack = session.theirNextSeq,
                     flags = TCP_SYN or TCP_ACK,
+                    window = MAX_TCP_WINDOW,
                     includeMss = true
                 )
                 session.ourSeq = (session.ourSeq + 1L) and 0xFFFFFFFFL
@@ -893,7 +953,8 @@ class PacketRouter(
             if (cmd.clientSeq == session.theirNextSeq) {
                 session.theirNextSeq = (session.theirNextSeq + cmd.payload.size.toLong()) and 0xFFFFFFFFL
                 session.pendingWrites.addLast(ByteBuffer.wrap(cmd.payload))
-                flushTcpPendingWrites(session)
+                session.pendingWriteBytes += cmd.payload.size
+                flushTcpPendingWrites(session, sendWindowUpdateIfOpened = false)
             }
             sendTcpControlPacket(
                 srcIp = session.dstIp,
@@ -902,7 +963,8 @@ class PacketRouter(
                 dstPort = session.key.srcPort,
                 seq = session.ourSeq,
                 ack = session.theirNextSeq,
-                flags = TCP_ACK
+                flags = TCP_ACK,
+                window = advertisedWindow(session)
             )
         }
 
@@ -916,7 +978,8 @@ class PacketRouter(
                 dstPort = session.key.srcPort,
                 seq = session.ourSeq,
                 ack = session.theirNextSeq,
-                flags = TCP_ACK
+                flags = TCP_ACK,
+                window = advertisedWindow(session)
             )
             if (session.pendingWrites.isEmpty()) {
                 try { session.channel.shutdownOutput() } catch (_: Exception) {}
@@ -930,7 +993,8 @@ class PacketRouter(
                     dstPort = session.key.srcPort,
                     seq = session.ourSeq,
                     ack = session.theirNextSeq,
-                    flags = TCP_FIN or TCP_ACK
+                    flags = TCP_FIN or TCP_ACK,
+                    window = advertisedWindow(session)
                 )
                 session.ourSeq = (session.ourSeq + 1L) and 0xFFFFFFFFL
             }
@@ -974,7 +1038,10 @@ class PacketRouter(
 
         session.lastActiveMs = nowMs
         try {
-            session.channel.write(ByteBuffer.wrap(cmd.payload))
+            val written = session.channel.write(ByteBuffer.wrap(cmd.payload))
+            if (written > 0) {
+                totalTxBytes.addAndGet(written.toLong())
+            }
         } catch (_: Exception) {
             udpSessions.remove(cmd.key)
             closeUdpSession(session)
@@ -995,6 +1062,7 @@ class PacketRouter(
                         seq = session.ourSeq,
                         ack = session.theirNextSeq,
                         flags = TCP_SYN or TCP_ACK,
+                        window = MAX_TCP_WINDOW,
                         includeMss = true
                     )
                     session.ourSeq = (session.ourSeq + 1L) and 0xFFFFFFFFL
@@ -1017,32 +1085,62 @@ class PacketRouter(
         }
 
         if (key.isWritable) {
-            flushTcpPendingWrites(session)
+            flushTcpPendingWrites(session, sendWindowUpdateIfOpened = true)
         }
         if (key.isReadable) {
             readFromTcpUpstream(key, session)
         }
     }
 
-    private fun flushTcpPendingWrites(session: TcpSession) {
+    /**
+     * Flushes queued TCP upload data to the real upstream socket, counts exact wire-transmitted bytes,
+     * and sends a TCP Window Update ACK whenever backpressure opens up.
+     */
+    private fun flushTcpPendingWrites(session: TcpSession, sendWindowUpdateIfOpened: Boolean) {
         val sk = session.selKey
+        val prevWin = advertisedWindow(session)
+        var drainedBytes = 0
         try {
             while (session.pendingWrites.isNotEmpty()) {
                 val buf = session.pendingWrites.first()
-                session.channel.write(buf)
+                val written = session.channel.write(buf)
+                if (written > 0) {
+                    drainedBytes += written
+                    session.pendingWriteBytes = (session.pendingWriteBytes - written).coerceAtLeast(0)
+                    totalTxBytes.addAndGet(written.toLong())
+                    session.lastActiveMs = SystemClock.elapsedRealtime()
+                }
                 if (buf.hasRemaining()) {
                     if (sk != null && sk.isValid) {
                         sk.interestOps(sk.interestOps() or SelectionKey.OP_WRITE)
                     }
-                    return
+                    break
                 }
                 session.pendingWrites.removeFirst()
             }
-            if (sk != null && sk.isValid) {
-                sk.interestOps(sk.interestOps() and SelectionKey.OP_WRITE.inv())
+            if (session.pendingWrites.isEmpty()) {
+                session.pendingWriteBytes = 0
+                if (sk != null && sk.isValid) {
+                    sk.interestOps(sk.interestOps() and SelectionKey.OP_WRITE.inv())
+                }
+                if (session.localFinReceived) {
+                    session.channel.shutdownOutput()
+                }
             }
-            if (session.localFinReceived) {
-                session.channel.shutdownOutput()
+            if (sendWindowUpdateIfOpened && drainedBytes > 0) {
+                val newWin = advertisedWindow(session)
+                if (prevWin < 24576 && newWin >= 32768) {
+                    sendTcpControlPacket(
+                        srcIp = session.dstIp,
+                        dstIp = session.srcIp,
+                        srcPort = session.key.dstPort,
+                        dstPort = session.key.srcPort,
+                        seq = session.ourSeq,
+                        ack = session.theirNextSeq,
+                        flags = TCP_ACK,
+                        window = newWin
+                    )
+                }
             }
         } catch (_: Exception) {
             tcpSessions.remove(session.key)
@@ -1067,7 +1165,6 @@ class PacketRouter(
             return
         }
 
-        // Read multiple segments per selector wake for high-speed throughput (up to 20+ MB/s)
         for (burst in 0 until MAX_TCP_READ_BURST) {
             val nowNs = SystemClock.elapsedRealtimeNanos()
             val allowedBytes = computeAllowedDownloadBytes(nowNs, rule)
@@ -1108,7 +1205,8 @@ class PacketRouter(
                         dstPort = session.key.srcPort,
                         seq = session.ourSeq,
                         ack = session.theirNextSeq,
-                        flags = TCP_FIN or TCP_ACK
+                        flags = TCP_FIN or TCP_ACK,
+                        window = advertisedWindow(session)
                     )
                     session.ourSeq = (session.ourSeq + 1L) and 0xFFFFFFFFL
                 }
@@ -1131,6 +1229,7 @@ class PacketRouter(
                 dstPort = session.key.srcPort,
                 seq = session.ourSeq,
                 ack = session.theirNextSeq,
+                window = advertisedWindow(session),
                 payloadBuffer = selectorReadBuffer,
                 payloadLen = bytesRead
             )
@@ -1189,8 +1288,6 @@ class PacketRouter(
 
     /**
      * Per-App Limit Priority (Override Fix) for Download:
-     * If a specific app has downloadLimitKbps > 0, it uses ONLY its own TokenBucket
-     * and completely bypasses globalDlBucket (so an 8 MB/s app limit overrides a 3 MB/s global limit).
      */
     private fun computeAllowedDownloadBytes(nowNs: Long, rule: AppRule?): Int {
         if (!shaperActive || rule?.isExempt == true) return MAX_TCP_PAYLOAD
@@ -1294,6 +1391,7 @@ class PacketRouter(
         seq: Long,
         ack: Long,
         flags: Int,
+        window: Int = MAX_TCP_WINDOW,
         includeMss: Boolean = false
     ) {
         synchronized(tunWriteLock) {
@@ -1308,7 +1406,7 @@ class PacketRouter(
             writeUInt32(txPacketArray, off + 8, ack)
             txPacketArray[off + 12] = ((tcpHeaderLen / 4) shl 4).toByte()
             txPacketArray[off + 13] = flags.toByte()
-            writeUInt16(txPacketArray, off + 14, 65535)
+            writeUInt16(txPacketArray, off + 14, window.coerceIn(0, MAX_TCP_WINDOW))
             writeUInt16(txPacketArray, off + 16, 0)
             writeUInt16(txPacketArray, off + 18, 0)
 
@@ -1338,6 +1436,7 @@ class PacketRouter(
         dstPort: Int,
         seq: Long,
         ack: Long,
+        window: Int,
         payloadBuffer: ByteBuffer,
         payloadLen: Int
     ) {
@@ -1353,7 +1452,7 @@ class PacketRouter(
             writeUInt32(txPacketArray, off + 8, ack)
             txPacketArray[off + 12] = ((tcpHeaderLen / 4) shl 4).toByte()
             txPacketArray[off + 13] = (TCP_PSH or TCP_ACK).toByte()
-            writeUInt16(txPacketArray, off + 14, 65535)
+            writeUInt16(txPacketArray, off + 14, window.coerceIn(0, MAX_TCP_WINDOW))
             writeUInt16(txPacketArray, off + 16, 0)
             writeUInt16(txPacketArray, off + 18, 0)
 

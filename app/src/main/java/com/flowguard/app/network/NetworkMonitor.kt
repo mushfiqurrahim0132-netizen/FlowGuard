@@ -103,6 +103,24 @@ class NetworkMonitor private constructor(context: Context) {
         _networkType.value = NetworkType.NONE
     }
 
+    /**
+     * Returns the currently preferred physical (non-VPN) Android Network (Wi-Fi preferred over Cellular)
+     * so protected UDP/WireGuard sockets bind directly to the real uplink interface.
+     */
+    fun getActiveUnderlyingNetwork(): Network? {
+        var wifiNet: Network? = null
+        var mobileNet: Network? = null
+        for ((net, type) in activeNetworks) {
+            if (type == NetworkType.WIFI) {
+                wifiNet = net
+                break
+            } else if (type == NetworkType.MOBILE && mobileNet == null) {
+                mobileNet = net
+            }
+        }
+        return wifiNet ?: mobileNet
+    }
+
     fun updateSpeedStats(
         downloadBytesPerSec: Long,
         uploadBytesPerSec: Long,

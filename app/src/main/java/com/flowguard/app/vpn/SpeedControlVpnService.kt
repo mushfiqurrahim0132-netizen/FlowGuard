@@ -279,6 +279,7 @@ class SpeedControlVpnService : VpnService() {
             tunFd = pfd,
             protectSocket = { socket -> protect(socket) },
             protectDatagram = { datagram -> protect(datagram) },
+            getActiveNetwork = { monitor.getActiveUnderlyingNetwork() },
             onStatsSample = { dlBps, ulBps, totalRx, totalTx, deltaRx, deltaTx, droppedIpv6 ->
                 monitor.updateSpeedStats(
                     downloadBytesPerSec = dlBps,
@@ -326,6 +327,8 @@ class SpeedControlVpnService : VpnService() {
 
         notificationObserverJob?.cancel()
         notificationObserverJob = serviceScope.launch {
+            var lastNotifMs = 0L
+            var lastEncState = EncryptionState.OFF
             combine(
                 monitor.speedStats,
                 monitor.networkType,
@@ -334,16 +337,21 @@ class SpeedControlVpnService : VpnService() {
                 Triple(stats, netType, encStatus)
             }.collect { (stats, netType, encStatus) ->
                 if (isServiceActive.get() && stats.isServiceRunning) {
-                    val updated = buildNotification(
-                        networkType = netType,
-                        dlBps = stats.downloadBytesPerSec,
-                        ulBps = stats.uploadBytesPerSec,
-                        shaperOn = shaperDesired.get(),
-                        encStatus = encStatus
-                    )
-                    try {
-                        notificationManager?.notify(NOTIFICATION_ID, updated)
-                    } catch (_: Throwable) {
+                    val now = System.currentTimeMillis()
+                    if (encStatus.state != lastEncState || now - lastNotifMs >= 500L) {
+                        lastNotifMs = now
+                        lastEncState = encStatus.state
+                        val updated = buildNotification(
+                            networkType = netType,
+                            dlBps = stats.downloadBytesPerSec,
+                            ulBps = stats.uploadBytesPerSec,
+                            shaperOn = shaperDesired.get(),
+                            encStatus = encStatus
+                        )
+                        try {
+                            notificationManager?.notify(NOTIFICATION_ID, updated)
+                        } catch (_: Throwable) {
+                        }
                     }
                 }
             }

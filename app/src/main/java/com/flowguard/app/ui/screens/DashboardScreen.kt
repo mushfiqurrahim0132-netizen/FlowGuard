@@ -250,8 +250,8 @@ fun DashboardScreen(
 @Composable
 private fun LiveSpeedGaugeCard(networkMonitor: NetworkMonitor) {
     val speedStats by networkMonitor.speedStats.collectAsStateWithLifecycle()
-    val dlHistory = remember { mutableStateListOf<Long>().apply { repeat(28) { add(0L) } } }
-    val ulHistory = remember { mutableStateListOf<Long>().apply { repeat(28) { add(0L) } } }
+    val dlHistory = remember { mutableStateListOf<Long>().apply { repeat(36) { add(0L) } } }
+    val ulHistory = remember { mutableStateListOf<Long>().apply { repeat(36) { add(0L) } } }
 
     LaunchedEffect(speedStats) {
         dlHistory.removeAt(0)
@@ -530,8 +530,9 @@ private fun IndependentEncryptionCard(
                         if (isBusy) {
                             CircularProgressIndicator(
                                 color = accent,
-                                strokeWidth = 2.2.dp,
-                                modifier = Modifier.size(20.dp)
+                                trackColor = accent.copy(alpha = 0.22f),
+                                strokeWidth = 2.5.dp,
+                                modifier = Modifier.size(22.dp)
                             )
                         } else {
                             Icon(
@@ -545,60 +546,63 @@ private fun IndependentEncryptionCard(
 
                     Spacer(modifier = Modifier.width(14.dp))
 
-                    Column {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "1.1.1.1 WARP / VPN",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = TextStyle(
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = FlowGuardColors.TextPrimary
+                            )
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(
+                                    when {
+                                        isConnected -> FlowGuardColors.TealAccent.copy(alpha = 0.22f)
+                                        isBusy -> FlowGuardColors.WarpCyan.copy(alpha = 0.22f)
+                                        isError -> FlowGuardColors.DangerRed.copy(alpha = 0.22f)
+                                        else -> Color(0x55222938)
+                                    }
+                                )
+                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                        ) {
                             Text(
-                                text = "1.1.1.1 WARP / VPN",
+                                text = when (encryptionStatus.state) {
+                                    EncryptionState.CONNECTED -> "ENCRYPTED"
+                                    EncryptionState.REGISTERING -> "REGISTERING"
+                                    EncryptionState.HANDSHAKING -> "CONNECTING"
+                                    EncryptionState.ERROR -> "ERROR"
+                                    EncryptionState.OFF -> "SEPARATE"
+                                },
+                                maxLines = 1,
+                                softWrap = false,
                                 style = TextStyle(
-                                    fontSize = 16.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = FlowGuardColors.TextPrimary
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 0.7.sp,
+                                    color = when {
+                                        isConnected -> FlowGuardColors.TealSoft
+                                        isBusy -> FlowGuardColors.WarpCyan
+                                        isError -> FlowGuardColors.DangerRed
+                                        else -> FlowGuardColors.TextMuted
+                                    }
                                 )
                             )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(
-                                        when {
-                                            isConnected -> FlowGuardColors.TealAccent.copy(alpha = 0.22f)
-                                            isBusy -> FlowGuardColors.WarpCyan.copy(alpha = 0.22f)
-                                            isError -> FlowGuardColors.DangerRed.copy(alpha = 0.22f)
-                                            else -> Color(0x55222938)
-                                        }
-                                    )
-                                    .padding(horizontal = 6.dp, vertical = 2.dp)
-                            ) {
-                                Text(
-                                    text = when (encryptionStatus.state) {
-                                        EncryptionState.CONNECTED -> "ENCRYPTED"
-                                        EncryptionState.REGISTERING -> "SETUP"
-                                        EncryptionState.HANDSHAKING -> "CONNECTING"
-                                        EncryptionState.ERROR -> "ERROR"
-                                        EncryptionState.OFF -> "SEPARATE"
-                                    },
-                                    style = TextStyle(
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        letterSpacing = 0.7.sp,
-                                        color = when {
-                                            isConnected -> FlowGuardColors.TealSoft
-                                            isBusy -> FlowGuardColors.WarpCyan
-                                            isError -> FlowGuardColors.DangerRed
-                                            else -> FlowGuardColors.TextMuted
-                                        }
-                                    )
-                                )
-                            }
                         }
 
-                        Spacer(modifier = Modifier.height(2.dp))
+                        Spacer(modifier = Modifier.height(4.dp))
 
                         Text(
                             text = when (encryptionStatus.state) {
                                 EncryptionState.CONNECTED -> {
                                     val ep = encryptionStatus.endpointLabel.ifBlank { "WireGuard Tunnel" }
-                                    "ISP encrypted • $ep"
+                                    val detail = encryptionStatus.detailMessage
+                                    if (detail.contains("ms")) "$detail • $ep" else "ISP encrypted • $ep"
                                 }
                                 EncryptionState.REGISTERING, EncryptionState.HANDSHAKING -> {
                                     encryptionStatus.detailMessage.ifBlank { "Establishing WireGuard handshake..." }
