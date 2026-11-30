@@ -131,7 +131,7 @@ fun ObsidianAmbientBackdrop(
             .background(FlowGuardColors.ObsidianBg)
             .drawWithCache {
                 val tealCenter = Offset(size.width * 0.16f, size.height * 0.11f)
-                val tealRadius = size.width * 0.88f
+                val tealRadius = (size.width * 0.88f).coerceAtLeast(1f)
                 val tealBrush = Brush.radialGradient(
                     colors = listOf(FlowGuardColors.TealGlow, Color.Transparent),
                     center = tealCenter,
@@ -139,7 +139,7 @@ fun ObsidianAmbientBackdrop(
                 )
 
                 val cyberCenter = Offset(size.width * 0.86f, size.height * 0.36f)
-                val cyberRadius = size.width * 0.84f
+                val cyberRadius = (size.width * 0.84f).coerceAtLeast(1f)
                 val cyberBrush = Brush.radialGradient(
                     colors = listOf(FlowGuardColors.CyberBlueGlow, Color.Transparent),
                     center = cyberCenter,
@@ -147,7 +147,7 @@ fun ObsidianAmbientBackdrop(
                 )
 
                 val amberCenter = Offset(size.width * 0.82f, size.height * 0.82f)
-                val amberRadius = size.width * 0.92f
+                val amberRadius = (size.width * 0.92f).coerceAtLeast(1f)
                 val amberBrush = Brush.radialGradient(
                     colors = listOf(FlowGuardColors.AmberGlow, Color.Transparent),
                     center = amberCenter,
@@ -247,7 +247,7 @@ fun SmokedGlassCard(
                     Brush.radialGradient(
                         colors = listOf(animatedGlowTint, Color.Transparent),
                         center = Offset(size.width * 0.16f, size.height * 0.14f),
-                        radius = size.maxDimension * 0.90f
+                        radius = (size.maxDimension * 0.90f).coerceAtLeast(1f)
                     )
                 } else {
                     null
@@ -344,7 +344,7 @@ fun GlassToggleSwitch(
             .drawWithContent {
                 // Liquid light wave filling the glass tube from left to right
                 if (clampedProgress > 0.01f) {
-                    val fillW = size.width * (0.34f + 0.66f * clampedProgress)
+                    val fillW = (size.width * (0.34f + 0.66f * clampedProgress)).coerceAtLeast(1f)
                     drawRoundRect(
                         brush = Brush.horizontalGradient(
                             colors = listOf(
@@ -669,7 +669,7 @@ fun DeveloperFooterBadge(modifier: Modifier = Modifier) {
         }
         Spacer(modifier = Modifier.height(4.dp))
         Text(
-            text = "FlowGuard • NetPulse v1.3",
+            text = "FlowGuard • NetPulse v1.4",
             style = TextStyle(fontSize = 10.sp, color = FlowGuardColors.TextMuted)
         )
     }

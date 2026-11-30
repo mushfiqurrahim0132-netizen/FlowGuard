@@ -31,7 +31,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -52,21 +51,23 @@ class SpeedControlVpnService : VpnService() {
         private const val CHANNEL_ID = "flowguard_vpn_status"
         private const val NOTIFICATION_ID = 1001
         private const val USAGE_FLUSH_INTERVAL_MS = 5_000L
+        private const val TUN_MTU = 1280
     }
 
-    private lateinit var rulesRepository: RulesRepository
-    private lateinit var networkMonitor: NetworkMonitor
-    private lateinit var notificationManager: NotificationManager
+    @Volatile
+    private var rulesRepository: RulesRepository? = null
+    @Volatile
+    private var networkMonitor: NetworkMonitor? = null
+    @Volatile
+    private var notificationManager: NotificationManager? = null
 
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
-        if (::networkMonitor.isInitialized) {
-            networkMonitor.updateEncryptionStatus(
-                EncryptionStatus(
-                    state = EncryptionState.ERROR,
-                    detailMessage = throwable.message ?: "VPN service error — tap to retry"
-                )
+        networkMonitor?.updateEncryptionStatus(
+            EncryptionStatus(
+                state = EncryptionState.ERROR,
+                detailMessage = throwable.message ?: "VPN service error — tap to retry"
             )
-        }
+        )
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + exceptionHandler)
@@ -124,32 +125,33 @@ class SpeedControlVpnService : VpnService() {
                 ACTION_STOP_ALL -> {
                     shaperDesired.set(false)
                     encryptionDesired.set(false)
-                    stopAllServices()
+                    stopAllServices(preserveEncryptionStatus = false)
                     stopSelf()
                     return START_NOT_STICKY
                 }
                 ACTION_SET_SHAPER -> {
                     shaperDesired.set(enableExtra)
-                    serviceScope.launch { rulesRepository.setShaperEnabled(enableExtra) }
+                    serviceScope.launch { rulesRepository?.setShaperEnabled(enableExtra) }
                     applyDesiredFeatureStates()
                 }
                 ACTION_SET_ENCRYPTION -> {
                     encryptionDesired.set(enableExtra)
-                    serviceScope.launch { rulesRepository.setEncryptionEnabled(enableExtra) }
+                    serviceScope.launch { rulesRepository?.setEncryptionEnabled(enableExtra) }
                     applyDesiredFeatureStates()
                 }
                 ACTION_RECONNECT_ENCRYPTION -> {
                     if (encryptionDesired.get() && isServiceActive.get()) {
                         startOrReloadEncryption()
                     } else if (!shaperDesired.get() && !encryptionDesired.get()) {
-                        stopAllServices()
+                        stopAllServices(preserveEncryptionStatus = false)
                         stopSelf()
                         return START_NOT_STICKY
                     }
                 }
                 else -> {
                     serviceScope.launch {
-                        val cfg = rulesRepository.configFlow.first()
+                        val repo = rulesRepository ?: return@launch
+                        val cfg = repo.configFlow.first()
                         shaperDesired.set(cfg.shaperEnabled)
                         encryptionDesired.set(cfg.encryptionEnabled)
                         applyDesiredFeatureStates()
@@ -157,7 +159,7 @@ class SpeedControlVpnService : VpnService() {
                 }
             }
         } catch (t: Throwable) {
-            networkMonitor.updateEncryptionStatus(
+            networkMonitor?.updateEncryptionStatus(
                 EncryptionStatus(
                     state = EncryptionState.ERROR,
                     detailMessage = t.message ?: "Service error — please retry"
@@ -174,25 +176,26 @@ class SpeedControlVpnService : VpnService() {
     override fun onRevoke() {
         shaperDesired.set(false)
         encryptionDesired.set(false)
-        stopAllServices()
+        stopAllServices(preserveEncryptionStatus = false)
         stopSelf()
         super.onRevoke()
     }
 
     override fun onDestroy() {
-        stopAllServices()
+        stopAllServices(preserveEncryptionStatus = true)
         serviceScope.cancel()
         super.onDestroy()
     }
 
     private fun ensureForegroundNotification() {
         if (isForegroundShown.compareAndSet(false, true)) {
+            val monitor = networkMonitor
             val initialNotification = buildNotification(
-                networkType = networkMonitor.networkType.value,
+                networkType = monitor?.networkType?.value ?: NetworkType.NONE,
                 dlBps = 0L,
                 ulBps = 0L,
                 shaperOn = shaperDesired.get(),
-                encStatus = networkMonitor.encryptionStatus.value
+                encStatus = monitor?.encryptionStatus?.value ?: EncryptionStatus()
             )
             startForegroundCompat(initialNotification)
         }
@@ -212,7 +215,7 @@ class SpeedControlVpnService : VpnService() {
         val wantEncryption = encryptionDesired.get()
 
         if (!wantShaper && !wantEncryption) {
-            stopAllServices()
+            stopAllServices(preserveEncryptionStatus = false)
             stopSelf()
             return
         }
@@ -221,10 +224,10 @@ class SpeedControlVpnService : VpnService() {
             shaperDesired.set(false)
             encryptionDesired.set(false)
             serviceScope.launch {
-                rulesRepository.setShaperEnabled(false)
-                rulesRepository.setEncryptionEnabled(false)
+                rulesRepository?.setShaperEnabled(false)
+                rulesRepository?.setEncryptionEnabled(false)
             }
-            networkMonitor.updateEncryptionStatus(
+            networkMonitor?.updateEncryptionStatus(
                 EncryptionStatus(
                     state = EncryptionState.ERROR,
                     detailMessage = "VPN permission denied or occupied by another app"
@@ -236,9 +239,11 @@ class SpeedControlVpnService : VpnService() {
         }
 
         packetRouter?.setShaperActive(wantShaper)
+        // Immediately reflect shaper state in UI without waiting 500ms for the next stats tick
+        networkMonitor?.setRuntimeFlags(isServiceRunning = true, isShaperActive = wantShaper)
 
         if (wantEncryption) {
-            val curState = networkMonitor.encryptionStatus.value.state
+            val curState = networkMonitor?.encryptionStatus?.value?.state ?: EncryptionState.OFF
             if (curState == EncryptionState.OFF || curState == EncryptionState.ERROR) {
                 startOrReloadEncryption()
             }
@@ -246,20 +251,23 @@ class SpeedControlVpnService : VpnService() {
             encryptionConnectJob?.cancel()
             encryptionConnectJob = null
             packetRouter?.disableWireGuard()
-            networkMonitor.updateEncryptionStatus(EncryptionStatus(state = EncryptionState.OFF))
+            networkMonitor?.updateEncryptionStatus(EncryptionStatus(state = EncryptionState.OFF))
         }
     }
 
     private fun ensureTunnelStarted(): Boolean {
         if (!isServiceActive.compareAndSet(false, true)) return true
 
-        networkMonitor.startMonitoring()
+        val monitor = networkMonitor ?: return false
+        val repo = rulesRepository ?: return false
+
+        monitor.startMonitoring()
         ensureForegroundNotification()
 
         val pfd = establishVpnInterface()
         if (pfd == null) {
             isServiceActive.set(false)
-            networkMonitor.setServiceStopped()
+            monitor.setServiceStopped(preserveEncryptionStatus = false)
             safeStopForeground()
             return false
         }
@@ -272,7 +280,7 @@ class SpeedControlVpnService : VpnService() {
             protectSocket = { socket -> protect(socket) },
             protectDatagram = { datagram -> protect(datagram) },
             onStatsSample = { dlBps, ulBps, totalRx, totalTx, deltaRx, deltaTx, droppedIpv6 ->
-                networkMonitor.updateSpeedStats(
+                monitor.updateSpeedStats(
                     downloadBytesPerSec = dlBps,
                     uploadBytesPerSec = ulBps,
                     totalSessionRxBytes = totalRx,
@@ -291,8 +299,8 @@ class SpeedControlVpnService : VpnService() {
         rulesObserverJob?.cancel()
         rulesObserverJob = serviceScope.launch {
             combine(
-                rulesRepository.configFlow,
-                networkMonitor.networkType
+                repo.configFlow,
+                monitor.networkType
             ) { config: FlowGuardConfig, netType: NetworkType ->
                 config to netType
             }.collect { (config, netType) ->
@@ -307,8 +315,8 @@ class SpeedControlVpnService : VpnService() {
         // Automatically re-bind WireGuard UDP socket when switching between Wi-Fi and Mobile Data
         networkHandoffJob?.cancel()
         networkHandoffJob = serviceScope.launch {
-            var lastNet = networkMonitor.networkType.value
-            networkMonitor.networkType.distinctUntilChanged().collect { netType ->
+            var lastNet = monitor.networkType.value
+            monitor.networkType.collect { netType ->
                 if (netType != NetworkType.NONE && netType != lastNet && encryptionDesired.get()) {
                     packetRouter?.rebindWireGuardSocket()
                 }
@@ -319,9 +327,9 @@ class SpeedControlVpnService : VpnService() {
         notificationObserverJob?.cancel()
         notificationObserverJob = serviceScope.launch {
             combine(
-                networkMonitor.speedStats,
-                networkMonitor.networkType,
-                networkMonitor.encryptionStatus
+                monitor.speedStats,
+                monitor.networkType,
+                monitor.encryptionStatus
             ) { stats, netType, encStatus ->
                 Triple(stats, netType, encStatus)
             }.collect { (stats, netType, encStatus) ->
@@ -334,7 +342,7 @@ class SpeedControlVpnService : VpnService() {
                         encStatus = encStatus
                     )
                     try {
-                        notificationManager.notify(NOTIFICATION_ID, updated)
+                        notificationManager?.notify(NOTIFICATION_ID, updated)
                     } catch (_: Throwable) {
                     }
                 }
@@ -347,15 +355,17 @@ class SpeedControlVpnService : VpnService() {
     private fun startOrReloadEncryption() {
         encryptionConnectJob?.cancel()
         encryptionConnectJob = serviceScope.launch {
+            val repo = rulesRepository ?: return@launch
+            val monitor = networkMonitor ?: return@launch
             try {
-                val cfg = rulesRepository.configFlow.first()
+                val cfg = repo.configFlow.first()
                 val mode = cfg.encryptionMode
 
                 val params: WireGuardParams = when (mode) {
                     EncryptionMode.WARP_AUTO -> {
                         var creds = cfg.warpCredentials
                         if (!creds.isValid) {
-                            networkMonitor.updateEncryptionStatus(
+                            monitor.updateEncryptionStatus(
                                 EncryptionStatus(
                                     state = EncryptionState.REGISTERING,
                                     mode = mode,
@@ -371,13 +381,13 @@ class SpeedControlVpnService : VpnService() {
                                 return@launch
                             }
                             creds = regResult.getOrThrow()
-                            rulesRepository.saveWarpCredentials(creds)
+                            repo.saveWarpCredentials(creds)
                         }
 
                         val priv = WireGuardCrypto.decodeKeyBase64(creds.privateKeyBase64)
                         val peer = WireGuardCrypto.decodeKeyBase64(creds.peerPublicKeyBase64)
                         if (priv == null || peer == null) {
-                            rulesRepository.clearWarpCredentials()
+                            repo.clearWarpCredentials()
                             failEncryption(mode, "Invalid WARP keys — tap again to regenerate")
                             return@launch
                         }
@@ -387,7 +397,6 @@ class SpeedControlVpnService : VpnService() {
                         val primaryHost = creds.endpointHost.ifBlank { "162.159.192.1" }
                         val primaryPort = if (creds.endpointPort in 1..65535) creds.endpointPort else 2408
 
-                        // Comprehensive Cloudflare WARP Anycast IP + port failover list for ISP bypass & top speed
                         val fallbacks = listOf(
                             primaryHost to 2408,
                             primaryHost to 500,
@@ -412,7 +421,7 @@ class SpeedControlVpnService : VpnService() {
                             fallbackEndpoints = fallbacks,
                             localIpv4Bytes = localIp,
                             reservedBytes = reserved,
-                            mtu = 1280,
+                            mtu = TUN_MTU,
                             label = "1.1.1.1 WARP"
                         )
                     }
@@ -459,7 +468,7 @@ class SpeedControlVpnService : VpnService() {
 
                 if (!encryptionDesired.get()) return@launch
 
-                networkMonitor.updateEncryptionStatus(
+                monitor.updateEncryptionStatus(
                     EncryptionStatus(
                         state = EncryptionState.HANDSHAKING,
                         mode = mode,
@@ -470,7 +479,7 @@ class SpeedControlVpnService : VpnService() {
 
                 packetRouter?.enableWireGuard(params) { connected, endpointLabel, detail ->
                     if (!encryptionDesired.get()) return@enableWireGuard
-                    networkMonitor.updateEncryptionStatus(
+                    monitor.updateEncryptionStatus(
                         EncryptionStatus(
                             state = if (connected) EncryptionState.CONNECTED else EncryptionState.HANDSHAKING,
                             mode = mode,
@@ -487,9 +496,9 @@ class SpeedControlVpnService : VpnService() {
 
     private suspend fun failEncryption(mode: EncryptionMode, message: String) {
         encryptionDesired.set(false)
-        rulesRepository.setEncryptionEnabled(false)
+        rulesRepository?.setEncryptionEnabled(false)
         packetRouter?.disableWireGuard()
-        networkMonitor.updateEncryptionStatus(
+        networkMonitor?.updateEncryptionStatus(
             EncryptionStatus(
                 state = EncryptionState.ERROR,
                 mode = mode,
@@ -497,12 +506,13 @@ class SpeedControlVpnService : VpnService() {
             )
         )
         if (!shaperDesired.get()) {
-            stopAllServices()
+            // Preserve the ERROR status so the user can read why it failed!
+            stopAllServices(preserveEncryptionStatus = true)
             stopSelf()
         }
     }
 
-    private fun stopAllServices() {
+    private fun stopAllServices(preserveEncryptionStatus: Boolean) {
         val wasActive = isServiceActive.compareAndSet(true, false)
         encryptionConnectJob?.cancel()
         encryptionConnectJob = null
@@ -521,10 +531,10 @@ class SpeedControlVpnService : VpnService() {
 
         flushPendingUsageNow()
         if (wasActive) {
-            networkMonitor.setServiceStopped()
+            networkMonitor?.setServiceStopped(preserveEncryptionStatus = preserveEncryptionStatus)
             serviceScope.launch {
-                rulesRepository.setShaperEnabled(false)
-                rulesRepository.setEncryptionEnabled(false)
+                rulesRepository?.setShaperEnabled(false)
+                rulesRepository?.setEncryptionEnabled(false)
             }
         }
         safeStopForeground()
@@ -534,7 +544,7 @@ class SpeedControlVpnService : VpnService() {
         return try {
             val builder = Builder()
                 .setSession("FlowGuard")
-                .setMtu(1500)
+                .setMtu(TUN_MTU)
                 .addAddress("10.0.0.2", 32)
                 .addRoute("0.0.0.0", 0)
                 .addAddress("fd00:1:fd00:1::2", 128)
@@ -578,10 +588,10 @@ class SpeedControlVpnService : VpnService() {
         val rx = pendingUsageRx.getAndSet(0L)
         val tx = pendingUsageTx.getAndSet(0L)
         if (rx <= 0L && tx <= 0L) return
-        val netType = networkMonitor.networkType.value
+        val netType = networkMonitor?.networkType?.value ?: NetworkType.NONE
         if (netType == NetworkType.NONE) return
         serviceScope.launch {
-            rulesRepository.addUsageBytes(netType, rx, tx)
+            rulesRepository?.addUsageBytes(netType, rx, tx)
         }
     }
 
@@ -609,7 +619,7 @@ class SpeedControlVpnService : VpnService() {
             description = "Shows real-time internet speed in the status bar while FlowGuard is active"
             setShowBadge(false)
         }
-        notificationManager.createNotificationChannel(channel)
+        notificationManager?.createNotificationChannel(channel)
     }
 
     private fun createSpeedStatusBarIcon(totalBytesPerSec: Long): IconCompat {

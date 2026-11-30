@@ -123,13 +123,22 @@ class NetworkMonitor private constructor(context: Context) {
         )
     }
 
+    fun setRuntimeFlags(isServiceRunning: Boolean, isShaperActive: Boolean) {
+        _speedStats.value = _speedStats.value.copy(
+            isServiceRunning = isServiceRunning,
+            isShaperActive = isShaperActive
+        )
+    }
+
     fun updateEncryptionStatus(status: EncryptionStatus) {
         _encryptionStatus.value = status
     }
 
-    fun setServiceStopped() {
+    fun setServiceStopped(preserveEncryptionStatus: Boolean = false) {
         _speedStats.value = SpeedStats(isServiceRunning = false, isShaperActive = false)
-        _encryptionStatus.value = EncryptionStatus(state = EncryptionState.OFF)
+        if (!preserveEncryptionStatus) {
+            _encryptionStatus.value = EncryptionStatus(state = EncryptionState.OFF)
+        }
     }
 
     @Suppress("DEPRECATION")

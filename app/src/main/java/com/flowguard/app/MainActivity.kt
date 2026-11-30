@@ -123,9 +123,13 @@ class MainActivity : ComponentActivity() {
                 startService(intent)
             }
         } catch (_: Throwable) {
-            try {
-                ContextCompat.startForegroundService(this, intent)
-            } catch (_: Throwable) {
+            // Only fall back to startForegroundService when activating/reconnecting;
+            // never promote a stop/disable intent to foreground (avoids Android 12+ FGS crash).
+            if (enabled || action == SpeedControlVpnService.ACTION_RECONNECT_ENCRYPTION) {
+                try {
+                    ContextCompat.startForegroundService(this, intent)
+                } catch (_: Throwable) {
+                }
             }
         }
     }

@@ -5,6 +5,7 @@ import android.util.Base64
 import java.math.BigInteger
 import java.security.SecureRandom
 import java.util.Arrays
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -13,18 +14,15 @@ import javax.crypto.spec.SecretKeySpec
  * RFC-compliant WireGuard cryptographic primitives:
  * - X25519 (RFC 7748)
  * - BLAKE2s & HMAC-BLAKE2s / HKDF (RFC 7693)
- * - ChaCha20-Poly1305 (RFC 8439) using Android BoringSSL/Conscrypt on API 28+ with pure Kotlin fallback
- * - XChaCha20-Poly1305 (HChaCha20) for WireGuard Type-3 Cookie Reply
- *
- * NOTE: All static lookup tables (BLAKE2S_IV, BLAKE2S_SIGMA, CURVE_P, POLY_P) MUST be declared
- * BEFORE any computed constants, and computed constants use lazy initialization to prevent
- * ExceptionInInitializerError on any Android JVM/ART version.
+ * - ChaCha20-Poly1305 (RFC 8439): hardware-accelerated BoringSSL on API 28+ with
+ *   zero-BigInteger 26-bit limb Poly1305 pure-Kotlin fallback.
+ * - XChaCha20-Poly1305 (HChaCha20) for WireGuard Type-3 Cookie Reply.
  */
 object WireGuardCrypto {
 
     private val secureRandom = SecureRandom()
 
-    // ---- Primitive tables & curve constants FIRST ----
+    // ---- Primitive tables & curve constants declared FIRST ----
     private val BLAKE2S_IV = intArrayOf(
         0x6A09E667, 0xBB67AE85.toInt(), 0x3C6EF372, 0xA54FF53A.toInt(),
         0x510E527F, 0x9B05688C.toInt(), 0x1F83D9AB, 0x5BE0CD19
@@ -47,8 +45,6 @@ object WireGuardCrypto {
     private val CURVE_P_MINUS_2 = CURVE_P.subtract(BigInteger.valueOf(2))
     private val A24 = BigInteger.valueOf(121665)
     private val BASEPOINT = ByteArray(32).also { it[0] = 9 }
-    private val POLY_P = BigInteger.ONE.shiftLeft(130).subtract(BigInteger.valueOf(5))
-    private val TWO_128 = BigInteger.ONE.shiftLeft(128)
 
     // ---- Protocol Labels ----
     val WG_CONSTRUCTION: ByteArray = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s".toByteArray(Charsets.US_ASCII)
@@ -64,14 +60,17 @@ object WireGuardCrypto {
             false
         } else {
             try {
-                // Self-test native BoringSSL ChaCha20-Poly1305 with both empty & non-empty plaintext
                 val c = Cipher.getInstance("ChaCha20-Poly1305")
                 val k = SecretKeySpec(ByteArray(32), "ChaCha20")
                 val iv = IvParameterSpec(ByteArray(12))
                 c.init(Cipher.ENCRYPT_MODE, k, iv)
                 c.updateAAD(byteArrayOf(1, 2, 3))
-                val out = c.doFinal()
-                out.size == 16
+                val enc = c.doFinal()
+                if (enc.size != 16) return@lazy false
+                c.init(Cipher.DECRYPT_MODE, k, iv)
+                c.updateAAD(byteArrayOf(1, 2, 3))
+                val dec = c.doFinal(enc)
+                dec.isEmpty()
             } catch (_: Throwable) {
                 false
             }
@@ -348,8 +347,11 @@ object WireGuardCrypto {
                     cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "ChaCha20"), IvParameterSpec(nonce12))
                     if (aad.isNotEmpty()) cipher.updateAAD(aad)
                     return cipher.doFinal(ciphertextAndTag, offset, length)
-                } catch (_: Throwable) {
+                } catch (_: AEADBadTagException) {
+                    // Authentic tag mismatch — reject packet immediately
                     return null
+                } catch (_: Throwable) {
+                    // OEM provider glitch — fall through to pure-Kotlin RFC 8439 implementation
                 }
             }
         }
@@ -440,41 +442,124 @@ object WireGuardCrypto {
         return out
     }
 
+    /**
+     * Fast 26-bit limb Poly1305 (Donna style) using pure 64-bit Long arithmetic (zero BigInteger allocations).
+     */
     private fun poly1305Tag(otk32: ByteArray, aad: ByteArray, ct: ByteArray, ctOff: Int, ctLen: Int): ByteArray {
-        val rBytes = otk32.copyOfRange(0, 16)
-        rBytes[3] = (rBytes[3].toInt() and 15).toByte()
-        rBytes[7] = (rBytes[7].toInt() and 15).toByte()
-        rBytes[11] = (rBytes[11].toInt() and 15).toByte()
-        rBytes[15] = (rBytes[15].toInt() and 15).toByte()
-        rBytes[4] = (rBytes[4].toInt() and 252).toByte()
-        rBytes[8] = (rBytes[8].toInt() and 252).toByte()
-        rBytes[12] = (rBytes[12].toInt() and 252).toByte()
-
-        val r = leBytesToBigInt(rBytes)
-        val s = leBytesToBigInt(otk32.copyOfRange(16, 32))
-
         val padAad = if (aad.size % 16 == 0) 0 else 16 - (aad.size % 16)
         val padCt = if (ctLen % 16 == 0) 0 else 16 - (ctLen % 16)
         val macInput = ByteArray(aad.size + padAad + ctLen + padCt + 16)
         var p = 0
-        System.arraycopy(aad, 0, macInput, p, aad.size); p += aad.size + padAad
-        System.arraycopy(ct, ctOff, macInput, p, ctLen); p += ctLen + padCt
+        if (aad.isNotEmpty()) {
+            System.arraycopy(aad, 0, macInput, p, aad.size)
+            p += aad.size + padAad
+        }
+        if (ctLen > 0) {
+            System.arraycopy(ct, ctOff, macInput, p, ctLen)
+            p += ctLen + padCt
+        }
         writeLeLong(macInput, p, aad.size.toLong()); p += 8
         writeLeLong(macInput, p, ctLen.toLong())
 
-        var acc = BigInteger.ZERO
+        val r0 = readLeUInt32(otk32, 0) and 0x3FFFFFFL
+        val r1 = (readLeUInt32(otk32, 3) ushr 2) and 0x3FFFF03L
+        val r2 = (readLeUInt32(otk32, 6) ushr 4) and 0x3FFC0FFL
+        val r3 = (readLeUInt32(otk32, 9) ushr 6) and 0x3F03FFFL
+        val r4 = (readLeUInt32(otk32, 12) ushr 8) and 0x00FFFFFL
+
+        val s1 = r1 * 5L
+        val s2 = r2 * 5L
+        val s3 = r3 * 5L
+        val s4 = r4 * 5L
+
+        var h0 = 0L
+        var h1 = 0L
+        var h2 = 0L
+        var h3 = 0L
+        var h4 = 0L
+
+        val block = ByteArray(16)
         var idx = 0
-        while (idx < macInput.size) {
-            val take = minOf(16, macInput.size - idx)
-            val chunk = ByteArray(take + 1)
-            System.arraycopy(macInput, idx, chunk, 0, take)
-            chunk[take] = 1
-            val n = leBytesToBigInt(chunk)
-            acc = acc.add(n).multiply(r).mod(POLY_P)
+        val n = macInput.size
+        while (idx < n) {
+            val rem = n - idx
+            val hibit: Long
+            val srcArr: ByteArray
+            val srcOff: Int
+            if (rem >= 16) {
+                srcArr = macInput
+                srcOff = idx
+                hibit = 1L shl 24
+            } else {
+                Arrays.fill(block, 0.toByte())
+                System.arraycopy(macInput, idx, block, 0, rem)
+                block[rem] = 1
+                srcArr = block
+                srcOff = 0
+                hibit = 0L
+            }
             idx += 16
+
+            val t0 = readLeUInt32(srcArr, srcOff)
+            val t1 = readLeUInt32(srcArr, srcOff + 4)
+            val t2 = readLeUInt32(srcArr, srcOff + 8)
+            val t3 = readLeUInt32(srcArr, srcOff + 12)
+
+            h0 += t0 and 0x3FFFFFFL
+            h1 += ((t0 ushr 26) or (t1 shl 6)) and 0x3FFFFFFL
+            h2 += ((t1 ushr 20) or (t2 shl 12)) and 0x3FFFFFFL
+            h3 += ((t2 ushr 14) or (t3 shl 18)) and 0x3FFFFFFL
+            h4 += (t3 ushr 8) or hibit
+
+            val d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1
+            var d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2
+            var d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3
+            var d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4
+            var d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0
+
+            var c = d0 ushr 26; h0 = d0 and 0x3FFFFFFL
+            d1 += c; c = d1 ushr 26; h1 = d1 and 0x3FFFFFFL
+            d2 += c; c = d2 ushr 26; h2 = d2 and 0x3FFFFFFL
+            d3 += c; c = d3 ushr 26; h3 = d3 and 0x3FFFFFFL
+            d4 += c; c = d4 ushr 26; h4 = d4 and 0x3FFFFFFL
+            h0 += c * 5L; c = h0 ushr 26; h0 = h0 and 0x3FFFFFFL
+            h1 += c
         }
-        val finalVal = acc.add(s).mod(TWO_128)
-        return bigIntToLe16(finalVal)
+
+        var c = h1 ushr 26; h1 = h1 and 0x3FFFFFFL
+        h2 += c; c = h2 ushr 26; h2 = h2 and 0x3FFFFFFL
+        h3 += c; c = h3 ushr 26; h3 = h3 and 0x3FFFFFFL
+        h4 += c; c = h4 ushr 26; h4 = h4 and 0x3FFFFFFL
+        h0 += c * 5L; c = h0 ushr 26; h0 = h0 and 0x3FFFFFFL
+        h1 += c
+
+        var g0 = h0 + 5L; c = g0 ushr 26; g0 = g0 and 0x3FFFFFFL
+        var g1 = h1 + c; c = g1 ushr 26; g1 = g1 and 0x3FFFFFFL
+        var g2 = h2 + c; c = g2 ushr 26; g2 = g2 and 0x3FFFFFFL
+        var g3 = h3 + c; c = g3 ushr 26; g3 = g3 and 0x3FFFFFFL
+        val g4 = h4 + c - (1L shl 26)
+
+        if (g4 >= 0L) {
+            h0 = g0; h1 = g1; h2 = g2; h3 = g3; h4 = g4
+        }
+
+        var f0 = (h0 or (h1 shl 26)) and 0xFFFFFFFFL
+        var f1 = ((h1 ushr 6) or (h2 shl 20)) and 0xFFFFFFFFL
+        var f2 = ((h2 ushr 12) or (h3 shl 14)) and 0xFFFFFFFFL
+        var f3 = ((h3 ushr 18) or (h4 shl 8)) and 0xFFFFFFFFL
+
+        f0 += readLeUInt32(otk32, 16)
+        f1 += readLeUInt32(otk32, 20) + (f0 ushr 32); f0 = f0 and 0xFFFFFFFFL
+        f2 += readLeUInt32(otk32, 24) + (f1 ushr 32); f1 = f1 and 0xFFFFFFFFL
+        f3 += readLeUInt32(otk32, 28) + (f2 ushr 32); f2 = f2 and 0xFFFFFFFFL
+        f3 = f3 and 0xFFFFFFFFL
+
+        val tag = ByteArray(16)
+        writeLeInt(tag, 0, f0.toInt())
+        writeLeInt(tag, 4, f1.toInt())
+        writeLeInt(tag, 8, f2.toInt())
+        writeLeInt(tag, 12, f3.toInt())
+        return tag
     }
 
     private fun pureAeadEncrypt(
@@ -521,6 +606,10 @@ object WireGuardCrypto {
             ((b[off + 3].toInt() and 0xFF) shl 24)
     }
 
+    private fun readLeUInt32(b: ByteArray, off: Int): Long {
+        return readLeInt(b, off).toLong() and 0xFFFFFFFFL
+    }
+
     fun writeLeInt(b: ByteArray, off: Int, v: Int) {
         b[off] = (v and 0xFF).toByte()
         b[off + 1] = ((v ushr 8) and 0xFF).toByte()
@@ -554,17 +643,6 @@ object WireGuardCrypto {
         var dst = 0
         for (i in be.size - 1 downTo 0) {
             if (dst >= 32) break
-            le[dst++] = be[i]
-        }
-        return le
-    }
-
-    private fun bigIntToLe16(v: BigInteger): ByteArray {
-        val be = v.toByteArray()
-        val le = ByteArray(16)
-        var dst = 0
-        for (i in be.size - 1 downTo 0) {
-            if (dst >= 16) break
             le[dst++] = be[i]
         }
         return le

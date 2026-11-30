@@ -48,9 +48,9 @@ class PacketRouter(
 ) {
 
     companion object {
-        private const val MTU = 1500
+        private const val MTU = 1280
         private const val READ_BUFFER_SIZE = 32768
-        private const val MAX_TCP_PAYLOAD = 1400
+        private const val MAX_TCP_PAYLOAD = 1240
         private const val MAX_TCP_READ_BURST = 8
         private const val STATS_INTERVAL_MS = 500L
         private const val SESSION_IDLE_TIMEOUT_MS = 60_000L
@@ -212,6 +212,7 @@ class PacketRouter(
         ) : PendingCommand()
 
         object CloseDirectSessions : PendingCommand()
+        object ResumePausedSessions : PendingCommand()
     }
 
     private class TcpSession(
@@ -298,6 +299,7 @@ class PacketRouter(
 
     fun setShaperActive(active: Boolean) {
         shaperActive = active
+        commandQueue.add(PendingCommand.ResumePausedSessions)
         selector?.wakeup()
     }
 
@@ -377,6 +379,7 @@ class PacketRouter(
         for ((pkg, bucket) in appUlBuckets) {
             if (!rules.containsKey(pkg)) bucket.updateLimitKbps(0)
         }
+        commandQueue.add(PendingCommand.ResumePausedSessions)
         selector?.wakeup()
     }
 
@@ -682,7 +685,7 @@ class PacketRouter(
         }
 
         if (waitNs > 0L) {
-            sleepNanos(waitNs)
+            sleepNanos(min(waitNs, 20_000_000L))
         }
     }
 
@@ -796,6 +799,7 @@ class PacketRouter(
                 is PendingCommand.TcpUpstreamWrite -> processTcpUpstreamWrite(cmd)
                 is PendingCommand.SendUdp -> processSendUdp(sel, cmd)
                 PendingCommand.CloseDirectSessions -> closeAllSessions()
+                PendingCommand.ResumePausedSessions -> resumeAllPausedSessions()
             }
         }
     }
@@ -1252,6 +1256,27 @@ class PacketRouter(
     private fun closeUdpSession(session: UdpSession) {
         try { session.selKey?.cancel() } catch (_: Exception) {}
         try { session.channel.close() } catch (_: Exception) {}
+    }
+
+    private fun resumeAllPausedSessions() {
+        for (session in tcpSessions.values) {
+            if (session.pausedUntilNs > 0L) {
+                session.pausedUntilNs = 0L
+                val sk = session.selKey
+                if (sk != null && sk.isValid && session.state == TcpState.ESTABLISHED) {
+                    sk.interestOps(sk.interestOps() or SelectionKey.OP_READ)
+                }
+            }
+        }
+        for (session in udpSessions.values) {
+            if (session.pausedUntilNs > 0L) {
+                session.pausedUntilNs = 0L
+                val sk = session.selKey
+                if (sk != null && sk.isValid) {
+                    sk.interestOps(sk.interestOps() or SelectionKey.OP_READ)
+                }
+            }
+        }
     }
 
     private fun closeAllSessions() {

@@ -8,6 +8,7 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.time.Instant
+import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 
 /**
@@ -16,11 +17,16 @@ import java.time.format.DateTimeFormatter
  */
 object WarpRegistrar {
 
-    private val API_ENDPOINTS = listOf(
-        "https://api.cloudflareclient.com/v0a2158/reg",
-        "https://api.cloudflareclient.com/v0a2405/reg",
-        "https://api.cloudflareclient.com/v0a4005/reg"
+    private val API_TARGETS = listOf(
+        "https://api.cloudflareclient.com/v0a2158/reg" to "a-6.11-2158",
+        "https://api.cloudflareclient.com/v0a2405/reg" to "a-6.15-2405",
+        "https://api.cloudflareclient.com/v0a4005/reg" to "a-6.35-4005",
+        "https://api.cloudflareclient.com/v0a2223/reg" to "a-6.12-2223"
     )
+
+    private val TOS_FORMATTER = DateTimeFormatter
+        .ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'+00:00'")
+        .withZone(ZoneOffset.UTC)
 
     fun registerNewDevice(): Result<WarpCredentials> {
         return try {
@@ -33,15 +39,16 @@ object WarpRegistrar {
                 put("key", pubB64)
                 put("install_id", "")
                 put("fcm_token", "")
-                put("tos", DateTimeFormatter.ISO_INSTANT.format(Instant.now()))
+                put("tos", TOS_FORMATTER.format(Instant.now()))
+                put("warp_enabled", true)
                 put("type", "Android")
-                put("model", "FlowGuard")
+                put("model", "Pixel 7")
                 put("locale", "en_US")
             }.toString()
 
             var lastError: Throwable = Exception("Unable to reach Cloudflare WARP API")
 
-            for (endpointUrl in API_ENDPOINTS) {
+            for ((endpointUrl, clientVer) in API_TARGETS) {
                 var conn: HttpURLConnection? = null
                 try {
                     conn = (URL(endpointUrl).openConnection() as HttpURLConnection).apply {
@@ -52,7 +59,7 @@ object WarpRegistrar {
                         setRequestProperty("Accept", "application/json")
                         setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                         setRequestProperty("User-Agent", "okhttp/3.12.1")
-                        setRequestProperty("CF-Client-Version", "a-6.11-2405")
+                        setRequestProperty("CF-Client-Version", clientVer)
                     }
 
                     OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
@@ -76,7 +83,9 @@ object WarpRegistrar {
                     val clientId = config.optString("client_id", "")
                     val iface = config.getJSONObject("interface")
                     val addresses = iface.getJSONObject("addresses")
-                    val localIpv4 = addresses.optString("v4", "172.16.0.2").substringBefore("/").ifBlank { "172.16.0.2" }
+                    val localIpv4 = addresses.optString("v4", "172.16.0.2")
+                        .substringBefore("/")
+                        .ifBlank { "172.16.0.2" }
 
                     val peers = config.getJSONArray("peers")
                     val peer = peers.getJSONObject(0)
