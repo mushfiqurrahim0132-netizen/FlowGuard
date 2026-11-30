@@ -36,6 +36,8 @@ data class GlobalLimits(
 data class AppRule(
     val packageName: String,
     val isBlocked: Boolean = false,
+    val blockWifi: Boolean = false,
+    val blockMobile: Boolean = false,
     val downloadLimitKbps: Int = 0,
     val uploadLimitKbps: Int = 0,
     val isExempt: Boolean = false
@@ -75,6 +77,7 @@ class RulesRepository private constructor(private val context: Context) {
         val USAGE_WIFI_TX = longPreferencesKey("usage_wifi_tx")
         val USAGE_MOBILE_RX = longPreferencesKey("usage_mobile_rx")
         val USAGE_MOBILE_TX = longPreferencesKey("usage_mobile_tx")
+        val USAGE_HISTORY_JSON = stringPreferencesKey("usage_history_json")
     }
 
     private val safePreferences: Flow<Preferences> = context.dataStore.data
@@ -116,6 +119,31 @@ class RulesRepository private constructor(private val context: Context) {
         }
     }
 
+    val monthlyUsageHistoryFlow: Flow<List<DailyUsageStats>> = safePreferences.map { prefs ->
+        val today = LocalDate.now().toEpochDay()
+        val cutoffDay = today - 30L
+        val map = parseUsageHistory(prefs[Keys.USAGE_HISTORY_JSON]).toMutableMap()
+
+        // Ensure today's live stats are reflected in the history list
+        val storedDay = prefs[Keys.USAGE_EPOCH_DAY] ?: today
+        if (storedDay == today) {
+            val todayStats = DailyUsageStats(
+                dateEpochDay = today,
+                wifiRxBytes = prefs[Keys.USAGE_WIFI_RX] ?: 0L,
+                wifiTxBytes = prefs[Keys.USAGE_WIFI_TX] ?: 0L,
+                mobileRxBytes = prefs[Keys.USAGE_MOBILE_RX] ?: 0L,
+                mobileTxBytes = prefs[Keys.USAGE_MOBILE_TX] ?: 0L
+            )
+            if (todayStats.totalBytes > 0L) {
+                map[today] = todayStats
+            }
+        }
+
+        map.values
+            .filter { it.dateEpochDay >= cutoffDay && it.totalBytes > 0L }
+            .sortedByDescending { it.dateEpochDay }
+    }
+
     suspend fun updateGlobalLimits(limits: GlobalLimits) {
         context.dataStore.edit { prefs ->
             prefs[Keys.WIFI_DL_KBPS] = limits.wifiDownloadKbps.coerceAtLeast(0)
@@ -133,6 +161,8 @@ class RulesRepository private constructor(private val context: Context) {
                 uploadLimitKbps = rule.uploadLimitKbps.coerceAtLeast(0)
             )
             if (!sanitized.isBlocked &&
+                !sanitized.blockWifi &&
+                !sanitized.blockMobile &&
                 !sanitized.isExempt &&
                 sanitized.downloadLimitKbps == 0 &&
                 sanitized.uploadLimitKbps == 0
@@ -170,7 +200,20 @@ class RulesRepository private constructor(private val context: Context) {
         context.dataStore.edit { prefs ->
             val today = LocalDate.now().toEpochDay()
             val storedDay = prefs[Keys.USAGE_EPOCH_DAY] ?: today
+            val history = parseUsageHistory(prefs[Keys.USAGE_HISTORY_JSON]).toMutableMap()
+
             if (storedDay != today) {
+                // Archive previous day before resetting
+                val prevStats = DailyUsageStats(
+                    dateEpochDay = storedDay,
+                    wifiRxBytes = prefs[Keys.USAGE_WIFI_RX] ?: 0L,
+                    wifiTxBytes = prefs[Keys.USAGE_WIFI_TX] ?: 0L,
+                    mobileRxBytes = prefs[Keys.USAGE_MOBILE_RX] ?: 0L,
+                    mobileTxBytes = prefs[Keys.USAGE_MOBILE_TX] ?: 0L
+                )
+                if (prevStats.totalBytes > 0L) {
+                    history[storedDay] = prevStats
+                }
                 prefs[Keys.USAGE_EPOCH_DAY] = today
                 prefs[Keys.USAGE_WIFI_RX] = 0L
                 prefs[Keys.USAGE_WIFI_TX] = 0L
@@ -191,16 +234,33 @@ class RulesRepository private constructor(private val context: Context) {
                 }
                 NetworkType.NONE -> Unit
             }
+
+            // Update today in history and prune older than 31 days
+            val updatedToday = DailyUsageStats(
+                dateEpochDay = today,
+                wifiRxBytes = prefs[Keys.USAGE_WIFI_RX] ?: 0L,
+                wifiTxBytes = prefs[Keys.USAGE_WIFI_TX] ?: 0L,
+                mobileRxBytes = prefs[Keys.USAGE_MOBILE_RX] ?: 0L,
+                mobileTxBytes = prefs[Keys.USAGE_MOBILE_TX] ?: 0L
+            )
+            history[today] = updatedToday
+            val cutoff = today - 31L
+            val pruned = history.filterKeys { it >= cutoff }
+            prefs[Keys.USAGE_HISTORY_JSON] = serializeUsageHistory(pruned.values)
         }
     }
 
     suspend fun resetDailyUsage() {
         context.dataStore.edit { prefs ->
-            prefs[Keys.USAGE_EPOCH_DAY] = LocalDate.now().toEpochDay()
+            val today = LocalDate.now().toEpochDay()
+            prefs[Keys.USAGE_EPOCH_DAY] = today
             prefs[Keys.USAGE_WIFI_RX] = 0L
             prefs[Keys.USAGE_WIFI_TX] = 0L
             prefs[Keys.USAGE_MOBILE_RX] = 0L
             prefs[Keys.USAGE_MOBILE_TX] = 0L
+            val history = parseUsageHistory(prefs[Keys.USAGE_HISTORY_JSON]).toMutableMap()
+            history.remove(today)
+            prefs[Keys.USAGE_HISTORY_JSON] = serializeUsageHistory(history.values)
         }
     }
 
@@ -216,6 +276,8 @@ class RulesRepository private constructor(private val context: Context) {
                 result[pkg] = AppRule(
                     packageName = pkg,
                     isBlocked = obj.optBoolean("blk", false),
+                    blockWifi = obj.optBoolean("bw", false),
+                    blockMobile = obj.optBoolean("bm", false),
                     downloadLimitKbps = obj.optInt("dl", 0).coerceAtLeast(0),
                     uploadLimitKbps = obj.optInt("ul", 0).coerceAtLeast(0),
                     isExempt = obj.optBoolean("ex", false)
@@ -233,9 +295,49 @@ class RulesRepository private constructor(private val context: Context) {
             val obj = JSONObject().apply {
                 put("pkg", rule.packageName)
                 put("blk", rule.isBlocked)
+                put("bw", rule.blockWifi)
+                put("bm", rule.blockMobile)
                 put("dl", rule.downloadLimitKbps)
                 put("ul", rule.uploadLimitKbps)
                 put("ex", rule.isExempt)
+            }
+            array.put(obj)
+        }
+        return array.toString()
+    }
+
+    private fun parseUsageHistory(rawJson: String?): Map<Long, DailyUsageStats> {
+        if (rawJson.isNullOrBlank()) return emptyMap()
+        return try {
+            val array = JSONArray(rawJson)
+            val result = LinkedHashMap<Long, DailyUsageStats>(array.length())
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                val day = obj.optLong("day", -1L)
+                if (day < 0L) continue
+                result[day] = DailyUsageStats(
+                    dateEpochDay = day,
+                    wifiRxBytes = obj.optLong("wrx", 0L).coerceAtLeast(0L),
+                    wifiTxBytes = obj.optLong("wtx", 0L).coerceAtLeast(0L),
+                    mobileRxBytes = obj.optLong("mrx", 0L).coerceAtLeast(0L),
+                    mobileTxBytes = obj.optLong("mtx", 0L).coerceAtLeast(0L)
+                )
+            }
+            result
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    private fun serializeUsageHistory(entries: Collection<DailyUsageStats>): String {
+        val array = JSONArray()
+        for (entry in entries) {
+            val obj = JSONObject().apply {
+                put("day", entry.dateEpochDay)
+                put("wrx", entry.wifiRxBytes)
+                put("wtx", entry.wifiTxBytes)
+                put("mrx", entry.mobileRxBytes)
+                put("mtx", entry.mobileTxBytes)
             }
             array.put(obj)
         }

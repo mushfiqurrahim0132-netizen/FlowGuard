@@ -12,6 +12,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -27,15 +28,22 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -43,20 +51,50 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import com.flowguard.app.ui.theme.FlowGuardColors
 import java.util.Locale
 import kotlin.math.log10
 import kotlin.math.pow
 import kotlin.math.roundToInt
+
+// 20 MB/s = 20 * 1024 KB/s = 20 * 8192 Kbps = 163_840 Kbps
+const val MAX_SLIDER_KBPS = 163_840
+
+fun Modifier.glassPressScale(onClick: () -> Unit): Modifier = composed {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (isPressed) 0.96f else 1f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium
+        ),
+        label = "glassPressScale"
+    )
+    this
+        .graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+        }
+        .clickable(
+            interactionSource = interactionSource,
+            indication = null,
+            onClick = onClick
+        )
+}
 
 @Composable
 fun ObsidianAmbientBackdrop(
@@ -161,10 +199,7 @@ fun GlassToggleSwitch(
             .clip(CircleShape)
             .background(FlowGuardColors.TrackDark)
             .border(1.dp, trackBorder, CircleShape)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null
-            ) { onCheckedChange(!checked) },
+            .glassPressScale { onCheckedChange(!checked) },
         contentAlignment = Alignment.CenterStart
     ) {
         Box(
@@ -185,11 +220,14 @@ fun GlassTickSlider(
     accentColor: Color,
     label: String,
     modifier: Modifier = Modifier,
-    maxKbps: Int = 50_000
+    maxKbps: Int = MAX_SLIDER_KBPS,
+    showManualInput: Boolean = true
 ) {
     val currentKbps by rememberUpdatedState(kbps)
     val currentOnPreview by rememberUpdatedState(onKbpsPreview)
     val currentOnCommit by rememberUpdatedState(onKbpsCommit)
+
+    var showInputDialog by remember { mutableStateOf(false) }
 
     val currentFraction = remember(kbps, maxKbps) { kbpsToFraction(kbps, maxKbps) }
     val animatedFraction by animateFloatAsState(
@@ -213,15 +251,38 @@ fun GlassTickSlider(
                     color = FlowGuardColors.TextSecondary
                 )
             )
-            Text(
-                text = formatKbpsLabel(kbps),
-                style = TextStyle(
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (kbps == 0) FlowGuardColors.TealSoft else accentColor,
-                    fontFeatureSettings = "tnum"
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = if (showManualInput) {
+                    Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0x551E222B))
+                        .border(1.dp, FlowGuardColors.GlassBorderDim, RoundedCornerShape(10.dp))
+                        .glassPressScale { showInputDialog = true }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                } else {
+                    Modifier
+                }
+            ) {
+                Text(
+                    text = formatSpeedCapLabel(kbps),
+                    style = TextStyle(
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (kbps == 0) FlowGuardColors.TealSoft else accentColor,
+                        fontFeatureSettings = "tnum"
+                    )
                 )
-            )
+                if (showManualInput) {
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Icon(
+                        imageVector = Icons.Rounded.Edit,
+                        contentDescription = "Type custom speed",
+                        tint = FlowGuardColors.TextMuted,
+                        modifier = Modifier.size(12.dp)
+                    )
+                }
+            }
         }
 
         Spacer(modifier = Modifier.height(10.dp))
@@ -303,6 +364,182 @@ fun GlassTickSlider(
                     size = Size(4.dp.toPx(), trackHeight + 4.dp.toPx()),
                     cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx())
                 )
+            }
+        }
+    }
+
+    if (showInputDialog) {
+        CustomSpeedInputDialog(
+            title = label,
+            initialKbps = kbps,
+            accentColor = accentColor,
+            onDismiss = { showInputDialog = false },
+            onConfirm = { newKbps ->
+                showInputDialog = false
+                currentOnPreview(newKbps)
+                currentOnCommit(newKbps)
+            }
+        )
+    }
+}
+
+@Composable
+fun CustomSpeedInputDialog(
+    title: String,
+    initialKbps: Int,
+    accentColor: Color,
+    onDismiss: () -> Unit,
+    onConfirm: (Int) -> Unit
+) {
+    val initialKBps = initialKbps / 8.0
+    var useMB by remember { mutableStateOf(initialKBps >= 1024.0 || initialKbps == 0) }
+    var textValue by remember {
+        mutableStateOf(
+            when {
+                initialKbps <= 0 -> ""
+                initialKBps >= 1024.0 -> String.format(Locale.US, "%.2f", initialKBps / 1024.0)
+                else -> String.format(Locale.US, "%.0f", initialKBps)
+            }
+        )
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        SmokedGlassCard(
+            cornerRadius = 24.dp,
+            accentGlow = accentColor,
+            contentPadding = 20.dp
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = "Set $title",
+                    style = TextStyle(
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = FlowGuardColors.TextPrimary
+                    )
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Enter 0 or leave empty for Unlimited",
+                    style = TextStyle(fontSize = 12.sp, color = FlowGuardColors.TextMuted)
+                )
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xFF151820))
+                            .border(1.dp, accentColor.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+                            .padding(horizontal = 14.dp, vertical = 12.dp)
+                    ) {
+                        if (textValue.isEmpty()) {
+                            Text(
+                                text = if (useMB) "e.g. 2.5" else "e.g. 512",
+                                style = TextStyle(fontSize = 15.sp, color = FlowGuardColors.TextMuted)
+                            )
+                        }
+                        BasicTextField(
+                            value = textValue,
+                            onValueChange = { raw ->
+                                if (raw.length <= 8 && raw.all { it.isDigit() || it == '.' }) {
+                                    textValue = raw
+                                }
+                            },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            cursorBrush = SolidColor(accentColor),
+                            textStyle = TextStyle(
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = FlowGuardColors.TextPrimary
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    // Unit Toggle: KB/s or MB/s
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(FlowGuardColors.TrackDark)
+                            .border(1.dp, FlowGuardColors.GlassBorderDim, RoundedCornerShape(14.dp))
+                            .padding(3.dp)
+                    ) {
+                        listOf(false to "KB/s", true to "MB/s").forEach { (isMbOption, unitLabel) ->
+                            val selected = useMB == isMbOption
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(11.dp))
+                                    .background(if (selected) accentColor.copy(alpha = 0.25f) else Color.Transparent)
+                                    .clickable { useMB = isMbOption }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                            ) {
+                                Text(
+                                    text = unitLabel,
+                                    style = TextStyle(
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (selected) FlowGuardColors.TextPrimary else FlowGuardColors.TextMuted
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(18.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0x551E222B))
+                            .glassPressScale(onDismiss)
+                            .padding(horizontal = 16.dp, vertical = 9.dp)
+                    ) {
+                        Text(
+                            text = "Cancel",
+                            style = TextStyle(fontSize = 13.sp, color = FlowGuardColors.TextSecondary)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(accentColor)
+                            .glassPressScale {
+                                val parsed = textValue.toDoubleOrNull() ?: 0.0
+                                val kbpsResult = if (parsed <= 0.0) {
+                                    0
+                                } else if (useMB) {
+                                    (parsed * 8192.0).roundToInt().coerceIn(8, 819_200)
+                                } else {
+                                    (parsed * 8.0).roundToInt().coerceIn(8, 819_200)
+                                }
+                                onConfirm(kbpsResult)
+                            }
+                            .padding(horizontal = 18.dp, vertical = 9.dp)
+                    ) {
+                        Text(
+                            text = "Apply",
+                            style = TextStyle(
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White
+                            )
+                        )
+                    }
+                }
             }
         }
     }
@@ -390,7 +627,7 @@ fun LiveSpeedGaugeAndSparkline(
                     if (ulRatio > 0.005f) {
                         drawArc(
                             brush = Brush.sweepGradient(
-                                colors = listOf(FlowGuardColors.AmberAccent, FlowGuardColors.AmberSoft)
+                                colors = listOf(FlowGuardColors.AmberDeep, FlowGuardColors.AmberAccent)
                             ),
                             startAngle = 135f,
                             sweepAngle = 270f * ulRatio,
@@ -415,7 +652,7 @@ fun LiveSpeedGaugeAndSparkline(
                     Text(
                         text = formatRateShort(dlBytesPerSec + ulBytesPerSec),
                         style = TextStyle(
-                            fontSize = 14.sp,
+                            fontSize = 13.sp,
                             fontWeight = FontWeight.Bold,
                             color = FlowGuardColors.TextPrimary,
                             fontFeatureSettings = "tnum"
@@ -549,7 +786,7 @@ private fun SpeedStatLine(
 
 fun kbpsToFraction(kbps: Int, maxKbps: Int): Float {
     if (kbps <= 0) return 0f
-    val minLog = log10(64f)
+    val minLog = log10(64f) // 8 KB/s
     val maxLog = log10(maxKbps.toFloat())
     val curLog = log10(kbps.coerceIn(64, maxKbps).toFloat())
     return ((curLog - minLog) / (maxLog - minLog)).coerceIn(0.03f, 1f)
@@ -559,20 +796,24 @@ fun fractionToKbps(fraction: Float, maxKbps: Int): Int {
     if (fraction <= 0.02f) return 0
     val minLog = log10(64f)
     val maxLog = log10(maxKbps.toFloat())
-    val raw = 10f.pow(minLog + fraction.coerceIn(0f, 1f) * (maxLog - minLog)).roundToInt()
-    return when {
-        raw < 100 -> 64
-        raw < 1000 -> ((raw + 32) / 64) * 64
-        raw < 10_000 -> ((raw + 128) / 256) * 256
-        else -> ((raw + 512) / 1024) * 1024
-    }.coerceAtMost(maxKbps)
+    val rawKbps = 10f.pow(minLog + fraction.coerceIn(0f, 1f) * (maxLog - minLog)).roundToInt()
+    val rawKBps = rawKbps / 8
+    val snappedKBps = when {
+        rawKBps < 16 -> 8
+        rawKBps < 128 -> ((rawKBps + 8) / 16) * 16
+        rawKBps < 1024 -> ((rawKBps + 32) / 64) * 64
+        else -> ((rawKBps + 128) / 256) * 256
+    }
+    return (snappedKBps * 8).coerceAtMost(maxKbps)
 }
 
-fun formatKbpsLabel(kbps: Int): String {
-    return when {
-        kbps <= 0 -> "Unlimited"
-        kbps < 1000 -> "$kbps Kbps"
-        else -> String.format(Locale.US, "%.1f Mbps", kbps / 1000.0)
+fun formatSpeedCapLabel(kbps: Int): String {
+    if (kbps <= 0) return "Unlimited"
+    val kBps = kbps / 8.0
+    return if (kBps < 1024.0) {
+        String.format(Locale.US, "%.0f KB/s", kBps)
+    } else {
+        String.format(Locale.US, "%.1f MB/s", kBps / 1024.0)
     }
 }
 
@@ -586,9 +827,9 @@ fun formatRate(bytesPerSec: Long): String {
 
 fun formatRateShort(bytesPerSec: Long): String {
     return when {
-        bytesPerSec < 1024L -> "${bytesPerSec}B/s"
-        bytesPerSec < 1024L * 1024L -> String.format(Locale.US, "%.0fK/s", bytesPerSec / 1024.0)
-        else -> String.format(Locale.US, "%.1fM/s", bytesPerSec / (1024.0 * 1024.0))
+        bytesPerSec < 1024L -> "${bytesPerSec} B/s"
+        bytesPerSec < 1024L * 1024L -> String.format(Locale.US, "%.0f KB/s", bytesPerSec / 1024.0)
+        else -> String.format(Locale.US, "%.1f MB/s", bytesPerSec / (1024.0 * 1024.0))
     }
 }
 

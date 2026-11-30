@@ -6,10 +6,16 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Typeface
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
+import androidx.core.graphics.drawable.IconCompat
 import com.flowguard.app.MainActivity
 import com.flowguard.app.data.FlowGuardConfig
 import com.flowguard.app.data.NetworkType
@@ -51,6 +57,20 @@ class SpeedControlVpnService : VpnService() {
     private val pendingUsageRx = AtomicLong(0L)
     private val pendingUsageTx = AtomicLong(0L)
     private val lastUsageFlushMs = AtomicLong(0L)
+
+    // Reusable paints for status bar real-time speed icon
+    private val valuePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 34f
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textAlign = Paint.Align.CENTER
+    }
+    private val unitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 20f
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textAlign = Paint.Align.CENTER
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -258,13 +278,37 @@ class SpeedControlVpnService : VpnService() {
     private fun createNotificationChannel() {
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "FlowGuard VPN Status",
+            "FlowGuard Live Speed",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Displays live bandwidth throttling speeds while FlowGuard is active"
+            description = "Shows real-time internet speed in the status bar while FlowGuard is active"
             setShowBadge(false)
         }
         notificationManager.createNotificationChannel(channel)
+    }
+
+    private fun createSpeedStatusBarIcon(totalBytesPerSec: Long): IconCompat {
+        val (topText, bottomText) = when {
+            totalBytesPerSec < 1024L -> totalBytesPerSec.toString() to "B/s"
+            totalBytesPerSec < 1024L * 1024L -> {
+                val kb = totalBytesPerSec / 1024.0
+                val str = if (kb >= 100.0) String.format(Locale.US, "%.0f", kb)
+                else String.format(Locale.US, "%.1f", kb)
+                str to "KB/s"
+            }
+            else -> {
+                val mb = totalBytesPerSec / (1024.0 * 1024.0)
+                val str = if (mb >= 10.0) String.format(Locale.US, "%.0f", mb)
+                else String.format(Locale.US, "%.1f", mb)
+                str to "MB/s"
+            }
+        }
+
+        val bitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawText(topText, 32f, 34f, valuePaint)
+        canvas.drawText(bottomText, 32f, 58f, unitPaint)
+        return IconCompat.createWithBitmap(bitmap)
     }
 
     private fun buildNotification(
@@ -296,11 +340,12 @@ class SpeedControlVpnService : VpnService() {
             NetworkType.NONE -> "Offline"
         }
 
+        val totalSpeed = dlBps + ulBps
         val speedLine = "$networkLabel  •  ↓ ${formatRate(dlBps)}  ↑ ${formatRate(ulBps)}"
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_download_done)
-            .setContentTitle("FlowGuard Active")
+            .setSmallIcon(createSpeedStatusBarIcon(totalSpeed))
+            .setContentTitle("FlowGuard • ${formatRate(totalSpeed)}")
             .setContentText(speedLine)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

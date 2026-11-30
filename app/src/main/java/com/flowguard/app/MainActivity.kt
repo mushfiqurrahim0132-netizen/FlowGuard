@@ -13,13 +13,13 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContentTransitionScope
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -60,6 +60,7 @@ import androidx.navigation.compose.rememberNavController
 import com.flowguard.app.data.RulesRepository
 import com.flowguard.app.network.NetworkMonitor
 import com.flowguard.app.ui.components.ObsidianAmbientBackdrop
+import com.flowguard.app.ui.components.glassPressScale
 import com.flowguard.app.ui.screens.AppListScreen
 import com.flowguard.app.ui.screens.DashboardScreen
 import com.flowguard.app.ui.theme.FlowGuardColors
@@ -183,8 +184,30 @@ private fun FlowGuardRootApp(
                 NavHost(
                     navController = navController,
                     startDestination = FlowGuardRoute.DASHBOARD.route,
-                    enterTransition = { fadeIn() },
-                    exitTransition = { fadeOut() },
+                    enterTransition = {
+                        slideIntoContainer(
+                            towards = AnimatedContentTransitionScope.SlideDirection.Left,
+                            animationSpec = tween(260)
+                        ) + fadeIn(tween(220))
+                    },
+                    exitTransition = {
+                        slideOutOfContainer(
+                            towards = AnimatedContentTransitionScope.SlideDirection.Left,
+                            animationSpec = tween(260)
+                        ) + fadeOut(tween(180))
+                    },
+                    popEnterTransition = {
+                        slideIntoContainer(
+                            towards = AnimatedContentTransitionScope.SlideDirection.Right,
+                            animationSpec = tween(260)
+                        ) + fadeIn(tween(220))
+                    },
+                    popExitTransition = {
+                        slideOutOfContainer(
+                            towards = AnimatedContentTransitionScope.SlideDirection.Right,
+                            animationSpec = tween(260)
+                        ) + fadeOut(tween(180))
+                    },
                     modifier = Modifier.fillMaxSize()
                 ) {
                     composable(FlowGuardRoute.DASHBOARD.route) {
@@ -274,10 +297,7 @@ private fun FloatingGlassNavBar(
                             Modifier
                         }
                     )
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) { onNavigate(destination) }
+                    .glassPressScale { onNavigate(destination) }
                     .padding(horizontal = 20.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {

@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Outer Circuit Ring Traces (Safe Zone: 22..86) -->
+    <path
+        android:pathData="M54,23 L74,34 L74,44"
+        android:strokeWidth="1.4"
+        android:strokeColor="#CC26D5BE"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M82,42 L82,66 L68,75"
+        android:strokeWidth="1.4"
+        android:strokeColor="#CC26D5BE"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M54,85 L34,74 L34,64"
+        android:strokeWidth="1.4"
+        android:strokeColor="#CC1A237E"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M26,66 L26,42 L40,33"
+        android:strokeWidth="1.4"
+        android:strokeColor="#CC26D5BE"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+
+    <!-- Circuit Nodes -->
+    <path android:fillColor="#FF26D5BE" android:pathData="M54,23m-2.5,0a2.5,2.5 0,1 1,5 0a2.5,2.5 0,1 1,-5 0" />
+    <path android:fillColor="#FF26D5BE" android:pathData="M82,42m-2.5,0a2.5,2.5 0,1 1,5 0a2.5,2.5 0,1 1,-5 0" />
+    <path android:fillColor="#FF26D5BE" android:pathData="M68,75m-2.5,0a2.5,2.5 0,1 1,5 0a2.5,2.5 0,1 1,-5 0" />
+    <path android:fillColor="#FF26D5BE" android:pathData="M54,85m-2.5,0a2.5,2.5 0,1 1,5 0a2.5,2.5 0,1 1,-5 0" />
+    <path android:fillColor="#FF26D5BE" android:pathData="M26,66m-2.5,0a2.5,2.5 0,1 1,5 0a2.5,2.5 0,1 1,-5 0" />
+    <path android:fillColor="#FF26D5BE" android:pathData="M26,42m-2.5,0a2.5,2.5 0,1 1,5 0a2.5,2.5 0,1 1,-5 0" />
+
+    <!-- Wireframe Globe Base -->
+    <path
+        android:fillColor="#CC0D1420"
+        android:pathData="M54,54m-22,0a22,22 0,1 1,44 0a22,22 0,1 1,-44 0"
+        android:strokeWidth="1.5"
+        android:strokeColor="#AA26D5BE" />
+
+    <!-- Globe Latitude & Longitude Wireframe Lines -->
+    <path
+        android:pathData="M33,46 Q54,41 75,46 M33,62 Q54,67 75,62 M32,54 L76,54"
+        android:strokeWidth="0.9"
+        android:strokeColor="#5526D5BE" />
+    <path
+        android:pathData="M54,32 L54,76 M54,32 Q42,54 54,76 M54,32 Q66,54 54,76"
+        android:strokeWidth="0.9"
+        android:strokeColor="#5526D5BE" />
+
+    <!-- F-Stream Top Bar (Teal #26D5BE) -->
+    <path android:pathData="M42,50 C42,41 47,38 56,38 L68,38 C67,42 64,44 59,44 L54,44 C48,44 45,46 42,51 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="42"
+                android:startY="44"
+                android:endX="68"
+                android:endY="44"
+                android:type="linear">
+                <item android:color="#FF26D5BE" android:offset="0.0" />
+                <item android:color="#FF4CE8D3" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- F-Stream Middle Bar (Primary Orange/Amber #FF7043 -> #FF3D00) -->
+    <path android:pathData="M42,59 C42,51 47,48 54,48 L64,48 C63,52 60,54 55,54 L52,54 C47,54 44,56 42,60 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="42"
+                android:startY="54"
+                android:endX="64"
+                android:endY="54"
+                android:type="linear">
+                <item android:color="#FFFF3D00" android:offset="0.0" />
+                <item android:color="#FFFF7043" android:offset="0.55" />
+                <item android:color="#FFFF9E66" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- F-Stream Bottom Matrix Stem -->
+    <path
+        android:fillColor="#B337474F"
+        android:pathData="M42,67 C42,60 46,57 52,57 L58,57 C57,60 55,62 51,62 L49,62 C47,62 46,64 46,67 Z"
+        android:strokeWidth="0.6"
+        android:strokeColor="#88FF7043" />
+
+    <!-- Dot-Matrix Accent on Bottom Bar -->
+    <path
+        android:fillColor="#CCFF7043"
+        android:pathData="M46,61m-0.8,0a0.8,0.8 0,1 1,1.6 0a0.8,0.8 0,1 1,-1.6 0 M49,59.5m-0.8,0a0.8,0.8 0,1 1,1.6 0a0.8,0.8 0,1 1,-1.6 0 M52,59.5m-0.8,0a0.8,0.8 0,1 1,1.6 0a0.8,0.8 0,1 1,-1.6 0 M55,59.5m-0.8,0a0.8,0.8 0,1 1,1.6 0a0.8,0.8 0,1 1,-1.6 0" />
+</vector>

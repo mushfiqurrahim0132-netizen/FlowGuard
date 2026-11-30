@@ -1,12 +1,16 @@
 package com.flowguard.app.ui.screens
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,7 +27,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.CellTower
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Wifi
@@ -60,11 +67,15 @@ import com.flowguard.app.network.SpeedStats
 import com.flowguard.app.ui.components.GlassTickSlider
 import com.flowguard.app.ui.components.GlassToggleSwitch
 import com.flowguard.app.ui.components.LiveSpeedGaugeAndSparkline
+import com.flowguard.app.ui.components.MAX_SLIDER_KBPS
 import com.flowguard.app.ui.components.SmokedGlassCard
 import com.flowguard.app.ui.components.formatBytesTotal
-import com.flowguard.app.ui.components.formatKbpsLabel
+import com.flowguard.app.ui.components.glassPressScale
 import com.flowguard.app.ui.theme.FlowGuardColors
 import kotlinx.coroutines.launch
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 @Composable
 fun DashboardScreen(
@@ -75,6 +86,7 @@ fun DashboardScreen(
 ) {
     val config by rulesRepository.configFlow.collectAsStateWithLifecycle(initialValue = FlowGuardConfig())
     val usage by rulesRepository.dailyUsageFlow.collectAsStateWithLifecycle(initialValue = DailyUsageStats())
+    val monthlyHistory by rulesRepository.monthlyUsageHistoryFlow.collectAsStateWithLifecycle(initialValue = emptyList())
     val networkType by networkMonitor.networkType.collectAsStateWithLifecycle()
     val speedStats by networkMonitor.speedStats.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
@@ -153,6 +165,7 @@ fun DashboardScreen(
         item {
             DailyUsageSummaryCard(
                 usage = usage,
+                monthlyHistory = monthlyHistory,
                 speedStats = speedStats,
                 onResetUsage = {
                     scope.launch { rulesRepository.resetDailyUsage() }
@@ -181,7 +194,7 @@ private fun DashboardHeader(
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     letterSpacing = 1.6.sp,
-                    color = FlowGuardColors.TextMuted
+                    color = FlowGuardColors.TealAccent
                 )
             )
             Spacer(modifier = Modifier.height(2.dp))
@@ -394,50 +407,49 @@ private fun GlobalLimitsControlCard(
 
     SmokedGlassCard {
         Column(modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text(
-                        text = "Global Bandwidth",
-                        style = TextStyle(
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = FlowGuardColors.TextPrimary
-                        )
-                    )
-                    Text(
-                        text = "Auto-switches when network changes",
-                        style = TextStyle(fontSize = 12.sp, color = FlowGuardColors.TextMuted)
-                    )
-                }
+            Text(
+                text = "Global Bandwidth",
+                style = TextStyle(
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = FlowGuardColors.TextPrimary
+                )
+            )
+            Text(
+                text = "Separate speed caps for Wi-Fi & Mobile Data",
+                style = TextStyle(fontSize = 12.sp, color = FlowGuardColors.TextMuted)
+            )
 
-                Row(
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(FlowGuardColors.TrackDark)
-                        .border(1.dp, FlowGuardColors.GlassBorderDim, CircleShape)
-                        .padding(3.dp)
-                ) {
-                    ProfileSegmentChip(
-                        label = "Wi-Fi",
-                        icon = Icons.Rounded.Wifi,
-                        selected = isWifi,
-                        isLiveNetwork = activeNetwork == NetworkType.WIFI,
-                        activeColor = FlowGuardColors.TealAccent,
-                        onClick = { onSelectProfile(NetworkType.WIFI) }
-                    )
-                    ProfileSegmentChip(
-                        label = "Mobile",
-                        icon = Icons.Rounded.CellTower,
-                        selected = !isWifi,
-                        isLiveNetwork = activeNetwork == NetworkType.MOBILE,
-                        activeColor = FlowGuardColors.AmberAccent,
-                        onClick = { onSelectProfile(NetworkType.MOBILE) }
-                    )
-                }
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Clean full-width segmented switcher (fixes circular clipping glitch)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(FlowGuardColors.TrackDark)
+                    .border(1.dp, FlowGuardColors.GlassBorderDim, RoundedCornerShape(16.dp))
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                ProfileSegmentChip(
+                    label = "Wi-Fi",
+                    icon = Icons.Rounded.Wifi,
+                    selected = isWifi,
+                    isLiveNetwork = activeNetwork == NetworkType.WIFI,
+                    activeColor = FlowGuardColors.TealAccent,
+                    onClick = { onSelectProfile(NetworkType.WIFI) },
+                    modifier = Modifier.weight(1f)
+                )
+                ProfileSegmentChip(
+                    label = "Mobile Data",
+                    icon = Icons.Rounded.CellTower,
+                    selected = !isWifi,
+                    isLiveNetwork = activeNetwork == NetworkType.MOBILE,
+                    activeColor = FlowGuardColors.AmberAccent,
+                    onClick = { onSelectProfile(NetworkType.MOBILE) },
+                    modifier = Modifier.weight(1f)
+                )
             }
 
             Spacer(modifier = Modifier.height(18.dp))
@@ -447,7 +459,9 @@ private fun GlobalLimitsControlCard(
                 onKbpsPreview = { draftDl = it },
                 onKbpsCommit = { finalDl -> commitCurrent(finalDl, draftUl) },
                 accentColor = FlowGuardColors.TealAccent,
-                label = "Download Cap"
+                label = "Download Cap",
+                maxKbps = MAX_SLIDER_KBPS,
+                showManualInput = true
             )
 
             Spacer(modifier = Modifier.height(14.dp))
@@ -457,18 +471,29 @@ private fun GlobalLimitsControlCard(
                 onKbpsPreview = { draftUl = it },
                 onKbpsCommit = { finalUl -> commitCurrent(draftDl, finalUl) },
                 accentColor = FlowGuardColors.AmberAccent,
-                label = "Upload Cap"
+                label = "Upload Cap",
+                maxKbps = MAX_SLIDER_KBPS,
+                showManualInput = true
             )
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
+            // Quick presets in KB/s & MB/s: Max, 256 KB/s, 1 MB/s, 5 MB/s, 10 MB/s
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                val presets = remember { listOf(0, 512, 2048, 5120, 10240) }
-                presets.forEach { preset ->
-                    val isSelected = draftDl == preset && draftUl == preset
+                val presets = remember {
+                    listOf(
+                        0 to "Max",
+                        2048 to "256K",
+                        8192 to "1 MB/s",
+                        40960 to "5 MB/s",
+                        81920 to "10 MB/s"
+                    )
+                }
+                presets.forEach { (presetKbps, labelText) ->
+                    val isSelected = draftDl == presetKbps && draftUl == presetKbps
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -482,18 +507,18 @@ private fun GlobalLimitsControlCard(
                                 else FlowGuardColors.GlassBorderDim,
                                 shape = RoundedCornerShape(12.dp)
                             )
-                            .clickable {
-                                draftDl = preset
-                                draftUl = preset
-                                commitCurrent(preset, preset)
+                            .glassPressScale {
+                                draftDl = presetKbps
+                                draftUl = presetKbps
+                                commitCurrent(presetKbps, presetKbps)
                             }
                             .padding(vertical = 8.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = if (preset == 0) "Max" else formatKbpsLabel(preset).replace(" Mbps", "M").replace(" Kbps", "K"),
+                            text = labelText,
                             style = TextStyle(
-                                fontSize = 11.sp,
+                                fontSize = 10.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = if (isSelected) Color.White else FlowGuardColors.TextSecondary
                             )
@@ -512,27 +537,34 @@ private fun ProfileSegmentChip(
     selected: Boolean,
     isLiveNetwork: Boolean,
     activeColor: Color,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     Row(
-        modifier = Modifier
-            .clip(CircleShape)
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
             .background(if (selected) activeColor.copy(alpha = 0.22f) else Color.Transparent)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .border(
+                width = 1.dp,
+                color = if (selected) activeColor.copy(alpha = 0.45f) else Color.Transparent,
+                shape = RoundedCornerShape(12.dp)
+            )
+            .glassPressScale(onClick)
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+        horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically
     ) {
         Icon(
             imageVector = icon,
             contentDescription = label,
             tint = if (selected) activeColor else FlowGuardColors.TextMuted,
-            modifier = Modifier.size(14.dp)
+            modifier = Modifier.size(15.dp)
         )
-        Spacer(modifier = Modifier.width(4.dp))
+        Spacer(modifier = Modifier.width(6.dp))
         Text(
-            text = if (isLiveNetwork) "$label•" else label,
+            text = if (isLiveNetwork) "$label •" else label,
             style = TextStyle(
-                fontSize = 11.sp,
+                fontSize = 12.sp,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                 color = if (selected) FlowGuardColors.TextPrimary else FlowGuardColors.TextMuted
             )
@@ -543,10 +575,20 @@ private fun ProfileSegmentChip(
 @Composable
 private fun DailyUsageSummaryCard(
     usage: DailyUsageStats,
+    monthlyHistory: List<DailyUsageStats>,
     speedStats: SpeedStats,
     onResetUsage: () -> Unit
 ) {
-    SmokedGlassCard {
+    var showMonthlyHistory by remember { mutableStateOf(false) }
+    val monthlyTotalBytes = remember(monthlyHistory) {
+        monthlyHistory.sumOf { it.totalBytes }
+    }
+    val dateFormatter = remember { DateTimeFormatter.ofPattern("dd MMM", Locale.US) }
+    val todayEpoch = remember { LocalDate.now().toEpochDay() }
+
+    SmokedGlassCard(
+        modifier = Modifier.animateContentSize(animationSpec = spring())
+    ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -621,6 +663,125 @@ private fun DailyUsageSummaryCard(
                         fontFeatureSettings = "tnum"
                     )
                 )
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Compact expandable Monthly History bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0x661E222B))
+                    .border(1.dp, FlowGuardColors.GlassBorderDim, RoundedCornerShape(14.dp))
+                    .glassPressScale { showMonthlyHistory = !showMonthlyHistory }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Rounded.CalendarMonth,
+                        contentDescription = "Monthly History",
+                        tint = FlowGuardColors.TealAccent,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Monthly History (30 Days)",
+                        style = TextStyle(
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = FlowGuardColors.TextPrimary
+                        )
+                    )
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = formatBytesTotal(monthlyTotalBytes),
+                        style = TextStyle(
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = FlowGuardColors.AmberSoft,
+                            fontFeatureSettings = "tnum"
+                        )
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Icon(
+                        imageVector = if (showMonthlyHistory) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = "Toggle history",
+                        tint = FlowGuardColors.TextSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            AnimatedVisibility(
+                visible = showMonthlyHistory,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (monthlyHistory.isEmpty()) {
+                        Text(
+                            text = "No usage recorded yet this month.",
+                            style = TextStyle(fontSize = 12.sp, color = FlowGuardColors.TextMuted),
+                            modifier = Modifier.padding(vertical = 6.dp)
+                        )
+                    } else {
+                        monthlyHistory.forEach { dayStats ->
+                            val dateLabel = if (dayStats.dateEpochDay == todayEpoch) {
+                                "Today"
+                            } else {
+                                LocalDate.ofEpochDay(dayStats.dateEpochDay).format(dateFormatter)
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0x44161920))
+                                    .border(1.dp, FlowGuardColors.GlassBorderDim, RoundedCornerShape(12.dp))
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column {
+                                    Text(
+                                        text = dateLabel,
+                                        style = TextStyle(
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = FlowGuardColors.TextPrimary
+                                        )
+                                    )
+                                    Text(
+                                        text = "Wi-Fi ${formatBytesTotal(dayStats.totalWifiBytes)}  •  Mobile ${formatBytesTotal(dayStats.totalMobileBytes)}",
+                                        style = TextStyle(
+                                            fontSize = 10.sp,
+                                            color = FlowGuardColors.TextMuted,
+                                            fontFeatureSettings = "tnum"
+                                        )
+                                    )
+                                }
+                                Text(
+                                    text = formatBytesTotal(dayStats.totalBytes),
+                                    style = TextStyle(
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = FlowGuardColors.TealSoft,
+                                        fontFeatureSettings = "tnum"
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }

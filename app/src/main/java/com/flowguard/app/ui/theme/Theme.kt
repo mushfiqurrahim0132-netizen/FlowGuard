@@ -18,14 +18,17 @@ object FlowGuardColors {
     val GlassBorderBright = Color(0x36FFFFFF)
     val GlassBorderDim = Color(0x14FFFFFF)
 
-    val AmberAccent = Color(0xFFFF6324)
-    val AmberSoft = Color(0xFFFF8A4C)
-    val AmberGlow = Color(0x38FF6324)
+    // Official Brand Palette from Spec Sheet
+    val TealAccent = Color(0xFF26D5BE)
+    val TealSoft = Color(0xFF5CE6D4)
+    val TealGlow = Color(0x3026D5BE)
 
-    val TealAccent = Color(0xFF3CB4AC)
-    val TealSoft = Color(0xFF66CFC8)
-    val TealGlow = Color(0x303CB4AC)
+    val AmberAccent = Color(0xFFFF7043)
+    val AmberDeep = Color(0xFFFF3D00)
+    val AmberSoft = Color(0xFFFF9673)
+    val AmberGlow = Color(0x38FF7043)
 
+    val CyberBlue = Color(0xFF1A237E)
     val DangerRed = Color(0xFFE8534A)
     val TextPrimary = Color(0xFFF3F5F8)
     val TextSecondary = Color(0xFF9AA2B1)
@@ -38,7 +41,7 @@ private val FlowGuardDarkColorScheme = darkColorScheme(
     onPrimary = Color.White,
     secondary = FlowGuardColors.TealAccent,
     onSecondary = Color(0xFF071514),
-    tertiary = FlowGuardColors.AmberSoft,
+    tertiary = FlowGuardColors.AmberDeep,
     background = FlowGuardColors.ObsidianBg,
     onBackground = FlowGuardColors.TextPrimary,
     surface = FlowGuardColors.CharcoalSurface,

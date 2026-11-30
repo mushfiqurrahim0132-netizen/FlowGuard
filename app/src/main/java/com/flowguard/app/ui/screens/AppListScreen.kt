@@ -2,13 +2,17 @@ package com.flowguard.app.ui.screens
 
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.util.LruCache
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,8 +33,10 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.CellTower
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -52,6 +58,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -65,12 +72,22 @@ import com.flowguard.app.data.FlowGuardConfig
 import com.flowguard.app.data.RulesRepository
 import com.flowguard.app.ui.components.GlassTickSlider
 import com.flowguard.app.ui.components.GlassToggleSwitch
+import com.flowguard.app.ui.components.MAX_SLIDER_KBPS
 import com.flowguard.app.ui.components.SmokedGlassCard
-import com.flowguard.app.ui.components.formatKbpsLabel
+import com.flowguard.app.ui.components.formatSpeedCapLabel
+import com.flowguard.app.ui.components.glassPressScale
 import com.flowguard.app.ui.theme.FlowGuardColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private object AppIconCache {
+    private val cache = LruCache<String, ImageBitmap>(180)
+    fun get(pkg: String): ImageBitmap? = synchronized(cache) { cache.get(pkg) }
+    fun put(pkg: String, bmp: ImageBitmap) {
+        synchronized(cache) { cache.put(pkg, bmp) }
+    }
+}
 
 private data class InstalledAppItem(
     val packageName: String,
@@ -135,7 +152,7 @@ fun AppListScreen(
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                         letterSpacing = 1.6.sp,
-                        color = FlowGuardColors.TextMuted
+                        color = FlowGuardColors.TealAccent
                     )
                 )
                 Spacer(modifier = Modifier.height(2.dp))
@@ -194,7 +211,8 @@ fun AppListScreen(
             ) {
                 items(
                     items = filteredApps,
-                    key = { it.packageName }
+                    key = { it.packageName },
+                    contentType = { "app_rule_card" }
                 ) { app ->
                     val rule = config.appRules[app.packageName]
                         ?: AppRule(packageName = app.packageName)
@@ -284,14 +302,19 @@ private fun AppRuleRowCard(
     onExpandToggle: () -> Unit,
     onUpdateRule: (AppRule) -> Unit
 ) {
-    val iconBitmap by produceState<ImageBitmap?>(initialValue = null, app.packageName) {
-        value = withContext(Dispatchers.IO) {
-            try {
-                packageManager.getApplicationIcon(app.packageName)
-                    .toBitmap(width = 96, height = 96)
-                    .asImageBitmap()
-            } catch (_: Exception) {
-                null
+    val cachedIcon = remember(app.packageName) { AppIconCache.get(app.packageName) }
+    val iconBitmap by produceState<ImageBitmap?>(initialValue = cachedIcon, app.packageName) {
+        if (value == null) {
+            value = withContext(Dispatchers.IO) {
+                try {
+                    val bmp = packageManager.getApplicationIcon(app.packageName)
+                        .toBitmap(width = 84, height = 84)
+                        .asImageBitmap()
+                    AppIconCache.put(app.packageName, bmp)
+                    bmp
+                } catch (_: Exception) {
+                    null
+                }
             }
         }
     }
@@ -305,10 +328,13 @@ private fun AppRuleRowCard(
 
     val statusText = remember(rule) {
         when {
-            rule.isBlocked -> "Blocked from internet"
+            rule.isBlocked -> "Blocked on all networks"
+            rule.blockWifi && rule.blockMobile -> "Wi-Fi & Mobile blocked"
+            rule.blockWifi -> "Mobile only (Wi-Fi off)"
+            rule.blockMobile -> "Wi-Fi only (Mobile off)"
             rule.downloadLimitKbps > 0 || rule.uploadLimitKbps > 0 -> {
-                val dl = if (rule.downloadLimitKbps > 0) "↓ ${formatKbpsLabel(rule.downloadLimitKbps)}" else "↓ Global"
-                val ul = if (rule.uploadLimitKbps > 0) "↑ ${formatKbpsLabel(rule.uploadLimitKbps)}" else "↑ Global"
+                val dl = if (rule.downloadLimitKbps > 0) "↓ ${formatSpeedCapLabel(rule.downloadLimitKbps)}" else "↓ Global"
+                val ul = if (rule.uploadLimitKbps > 0) "↑ ${formatSpeedCapLabel(rule.uploadLimitKbps)}" else "↑ Global"
                 "$dl  •  $ul"
             }
             else -> "Using global limits"
@@ -316,7 +342,8 @@ private fun AppRuleRowCard(
     }
 
     val glowColor = when {
-        rule.isBlocked -> FlowGuardColors.DangerRed
+        rule.isBlocked || (rule.blockWifi && rule.blockMobile) -> FlowGuardColors.DangerRed
+        rule.blockWifi || rule.blockMobile -> FlowGuardColors.AmberAccent
         rule.downloadLimitKbps > 0 || rule.uploadLimitKbps > 0 -> FlowGuardColors.TealAccent
         else -> null
     }
@@ -333,7 +360,7 @@ private fun AppRuleRowCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable(onClick = onExpandToggle),
+                    .glassPressScale(onExpandToggle),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Box(
@@ -382,6 +409,7 @@ private fun AppRuleRowCard(
                             fontSize = 12.sp,
                             color = when {
                                 rule.isBlocked -> FlowGuardColors.DangerRed
+                                rule.blockWifi || rule.blockMobile -> FlowGuardColors.AmberSoft
                                 rule.downloadLimitKbps > 0 || rule.uploadLimitKbps > 0 -> FlowGuardColors.TealSoft
                                 else -> FlowGuardColors.TextMuted
                             },
@@ -420,12 +448,41 @@ private fun AppRuleRowCard(
                 }
             }
 
-            AnimatedVisibility(visible = expanded && !rule.isBlocked) {
+            AnimatedVisibility(
+                visible = expanded && !rule.isBlocked,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
+            ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = 14.dp)
                 ) {
+                    // Per-App Wi-Fi & Mobile Data Access Toggles
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        NetworkAccessChip(
+                            label = if (rule.blockWifi) "Wi-Fi Blocked" else "Wi-Fi Allowed",
+                            icon = Icons.Rounded.Wifi,
+                            allowed = !rule.blockWifi,
+                            activeColor = FlowGuardColors.TealAccent,
+                            onClick = { onUpdateRule(rule.copy(blockWifi = !rule.blockWifi)) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        NetworkAccessChip(
+                            label = if (rule.blockMobile) "Mobile Blocked" else "Mobile Allowed",
+                            icon = Icons.Rounded.CellTower,
+                            allowed = !rule.blockMobile,
+                            activeColor = FlowGuardColors.AmberAccent,
+                            onClick = { onUpdateRule(rule.copy(blockMobile = !rule.blockMobile)) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
                     GlassTickSlider(
                         kbps = draftDl,
                         onKbpsPreview = { draftDl = it },
@@ -434,7 +491,8 @@ private fun AppRuleRowCard(
                         },
                         accentColor = FlowGuardColors.TealAccent,
                         label = "App Download Limit",
-                        maxKbps = 25_000
+                        maxKbps = MAX_SLIDER_KBPS,
+                        showManualInput = true
                     )
 
                     Spacer(modifier = Modifier.height(10.dp))
@@ -447,10 +505,11 @@ private fun AppRuleRowCard(
                         },
                         accentColor = FlowGuardColors.AmberAccent,
                         label = "App Upload Limit",
-                        maxKbps = 25_000
+                        maxKbps = MAX_SLIDER_KBPS,
+                        showManualInput = true
                     )
 
-                    if (draftDl > 0 || draftUl > 0) {
+                    if (draftDl > 0 || draftUl > 0 || rule.blockWifi || rule.blockMobile) {
                         Spacer(modifier = Modifier.height(8.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -462,11 +521,13 @@ private fun AppRuleRowCard(
                                     .clip(RoundedCornerShape(10.dp))
                                     .background(Color(0x551E222B))
                                     .border(1.dp, FlowGuardColors.GlassBorderDim, RoundedCornerShape(10.dp))
-                                    .clickable {
+                                    .glassPressScale {
                                         draftDl = 0
                                         draftUl = 0
                                         onUpdateRule(
                                             rule.copy(
+                                                blockWifi = false,
+                                                blockMobile = false,
                                                 downloadLimitKbps = 0,
                                                 uploadLimitKbps = 0
                                             )
@@ -484,6 +545,49 @@ private fun AppRuleRowCard(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun NetworkAccessChip(
+    label: String,
+    icon: ImageVector,
+    allowed: Boolean,
+    activeColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val bgColor = if (allowed) activeColor.copy(alpha = 0.16f) else FlowGuardColors.DangerRed.copy(alpha = 0.16f)
+    val borderColor = if (allowed) activeColor.copy(alpha = 0.45f) else FlowGuardColors.DangerRed.copy(alpha = 0.45f)
+    val tint = if (allowed) activeColor else FlowGuardColors.DangerRed
+
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(bgColor)
+            .border(1.dp, borderColor, RoundedCornerShape(12.dp))
+            .glassPressScale(onClick)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = tint,
+            modifier = Modifier.size(14.dp)
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(
+            text = label,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = TextStyle(
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (allowed) FlowGuardColors.TextPrimary else FlowGuardColors.DangerRed
+            )
+        )
     }
 }
 

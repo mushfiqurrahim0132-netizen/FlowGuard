@@ -378,6 +378,16 @@ class PacketRouter(
         }
     }
 
+    private fun isRuleBlockedOnCurrentNetwork(rule: AppRule?): Boolean {
+        if (rule == null) return false
+        if (rule.isBlocked) return true
+        return when (activeNetworkType) {
+            NetworkType.WIFI -> rule.blockWifi
+            NetworkType.MOBILE -> rule.blockMobile
+            NetworkType.NONE -> false
+        }
+    }
+
     private fun handleIpv4Packet(pkt: ByteArray, length: Int) {
         val ihl = (pkt[0].toInt() and 0x0F) * 4
         if (ihl < 20 || length < ihl) return
@@ -405,7 +415,7 @@ class PacketRouter(
         val pkgName = if (uid >= 0) resolvePackageName(uid) else null
         val rule = if (pkgName != null) appRules[pkgName] else null
 
-        if (rule?.isBlocked == true) {
+        if (isRuleBlockedOnCurrentNetwork(rule)) {
             if (protocol == PROTOCOL_TCP) {
                 val tcpHeaderLen = ((pkt[ihl + 12].toInt() ushr 4) and 0x0F) * 4
                 val flags = pkt[ihl + 13].toInt() and 0x3F
@@ -902,7 +912,7 @@ class PacketRouter(
 
     private fun readFromTcpUpstream(key: SelectionKey, session: TcpSession) {
         val rule = session.packageName?.let { appRules[it] }
-        if (rule?.isBlocked == true) {
+        if (isRuleBlockedOnCurrentNetwork(rule)) {
             tcpSessions.remove(session.key)
             closeTcpSession(session)
             sendTcpControlPacket(
@@ -989,7 +999,7 @@ class PacketRouter(
         if (!key.isReadable) return
 
         val rule = session.packageName?.let { appRules[it] }
-        if (rule?.isBlocked == true) {
+        if (isRuleBlockedOnCurrentNetwork(rule)) {
             udpSessions.remove(session.key)
             closeUdpSession(session)
             return
