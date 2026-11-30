@@ -30,6 +30,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -51,6 +53,7 @@ class SpeedControlVpnService : VpnService() {
         private const val CHANNEL_ID = "flowguard_vpn_status"
         private const val NOTIFICATION_ID = 1001
         private const val USAGE_FLUSH_INTERVAL_MS = 5_000L
+        private const val NOTIFICATION_MIN_INTERVAL_MS = 500L
         private const val TUN_MTU = 1280
     }
 
@@ -327,33 +330,29 @@ class SpeedControlVpnService : VpnService() {
 
         notificationObserverJob?.cancel()
         notificationObserverJob = serviceScope.launch {
-            var lastNotifMs = 0L
-            var lastEncState = EncryptionState.OFF
+            // conflate() keeps only the newest value while we wait, so the final state
+            // (e.g. speed dropping to 0) is always posted instead of being skipped.
             combine(
                 monitor.speedStats,
                 monitor.networkType,
                 monitor.encryptionStatus
             ) { stats, netType, encStatus ->
                 Triple(stats, netType, encStatus)
-            }.collect { (stats, netType, encStatus) ->
+            }.conflate().collect { (stats, netType, encStatus) ->
                 if (isServiceActive.get() && stats.isServiceRunning) {
-                    val now = System.currentTimeMillis()
-                    if (encStatus.state != lastEncState || now - lastNotifMs >= 500L) {
-                        lastNotifMs = now
-                        lastEncState = encStatus.state
-                        val updated = buildNotification(
-                            networkType = netType,
-                            dlBps = stats.downloadBytesPerSec,
-                            ulBps = stats.uploadBytesPerSec,
-                            shaperOn = shaperDesired.get(),
-                            encStatus = encStatus
-                        )
-                        try {
-                            notificationManager?.notify(NOTIFICATION_ID, updated)
-                        } catch (_: Throwable) {
-                        }
+                    val updated = buildNotification(
+                        networkType = netType,
+                        dlBps = stats.downloadBytesPerSec,
+                        ulBps = stats.uploadBytesPerSec,
+                        shaperOn = shaperDesired.get(),
+                        encStatus = encStatus
+                    )
+                    try {
+                        notificationManager?.notify(NOTIFICATION_ID, updated)
+                    } catch (_: Throwable) {
                     }
                 }
+                delay(NOTIFICATION_MIN_INTERVAL_MS)
             }
         }
 

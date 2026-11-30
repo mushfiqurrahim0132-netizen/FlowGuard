@@ -52,6 +52,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -59,6 +60,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,6 +85,7 @@ import com.flowguard.app.data.RulesRepository
 import com.flowguard.app.network.EncryptionState
 import com.flowguard.app.network.EncryptionStatus
 import com.flowguard.app.network.NetworkMonitor
+import com.flowguard.app.network.SpeedStats
 import com.flowguard.app.ui.components.DeveloperFooterBadge
 import com.flowguard.app.ui.components.GlassTickSlider
 import com.flowguard.app.ui.components.GlassToggleSwitch
@@ -93,6 +96,9 @@ import com.flowguard.app.ui.components.SmokedGlassCard
 import com.flowguard.app.ui.components.formatBytesTotal
 import com.flowguard.app.ui.components.glassPressScale
 import com.flowguard.app.ui.theme.FlowGuardColors
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
@@ -247,17 +253,40 @@ fun DashboardScreen(
     }
 }
 
+/**
+ * Observes a single field of the live speed stats. The speed stats update 4x per second, so
+ * composables that only need one field (e.g. "is running") must not collect the whole object,
+ * otherwise their entire card recomposes 4x per second while the user scrolls.
+ */
+@Composable
+private fun <T> rememberSpeedStat(
+    networkMonitor: NetworkMonitor,
+    selector: (SpeedStats) -> T
+): State<T> {
+    val flow = remember(networkMonitor) {
+        networkMonitor.speedStats.map(selector).distinctUntilChanged()
+    }
+    return flow.collectAsStateWithLifecycle(initialValue = selector(networkMonitor.speedStats.value))
+}
+
 @Composable
 private fun LiveSpeedGaugeCard(networkMonitor: NetworkMonitor) {
     val speedStats by networkMonitor.speedStats.collectAsStateWithLifecycle()
     val dlHistory = remember { mutableStateListOf<Long>().apply { repeat(36) { add(0L) } } }
     val ulHistory = remember { mutableStateListOf<Long>().apply { repeat(36) { add(0L) } } }
 
-    LaunchedEffect(speedStats) {
-        dlHistory.removeAt(0)
-        dlHistory.add(if (speedStats.isServiceRunning) speedStats.downloadBytesPerSec else 0L)
-        ulHistory.removeAt(0)
-        ulHistory.add(if (speedStats.isServiceRunning) speedStats.uploadBytesPerSec else 0L)
+    // Sample at a fixed cadence so the sparkline time axis stays uniform even when the
+    // speed value does not change (StateFlow would otherwise skip identical emissions).
+    val latestStats by rememberUpdatedState(speedStats)
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(250L)
+            val stats = latestStats
+            dlHistory.removeAt(0)
+            dlHistory.add(if (stats.isServiceRunning) stats.downloadBytesPerSec else 0L)
+            ulHistory.removeAt(0)
+            ulHistory.add(if (stats.isServiceRunning) stats.uploadBytesPerSec else 0L)
+        }
     }
 
     SmokedGlassCard(
@@ -279,8 +308,7 @@ private fun DashboardHeaderSection(
     networkType: NetworkType,
     networkMonitor: NetworkMonitor
 ) {
-    val speedStats by networkMonitor.speedStats.collectAsStateWithLifecycle()
-    val isAnyActive = speedStats.isServiceRunning
+    val isAnyActive by rememberSpeedStat(networkMonitor) { it.isServiceRunning }
 
     Row(
         modifier = Modifier
@@ -356,9 +384,8 @@ private fun MasterShaperCardSection(
     activeAppRulesCount: Int,
     onToggle: (Boolean) -> Unit
 ) {
-    val speedStats by networkMonitor.speedStats.collectAsStateWithLifecycle()
-    val isRunning = speedStats.isShaperActive
-    val droppedIpv6Packets = speedStats.droppedIpv6Packets
+    val isRunning by rememberSpeedStat(networkMonitor) { it.isShaperActive }
+    val droppedIpv6Packets by rememberSpeedStat(networkMonitor) { it.droppedIpv6Packets }
 
     val badgeBg by animateColorAsState(
         targetValue = if (isRunning) FlowGuardColors.AmberGlow else Color(0xFF1A202D),

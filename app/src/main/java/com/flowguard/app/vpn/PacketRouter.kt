@@ -59,7 +59,6 @@ class PacketRouter(
         private const val CLEANUP_INTERVAL_MS = 2_000L
         private const val SESSION_IDLE_TIMEOUT_MS = 60_000L
         private const val CLOSING_TIMEOUT_MS = 4_000L
-        private const val PROTOCOL_ICMP = 1
         private const val PROTOCOL_TCP = 6
         private const val PROTOCOL_UDP = 17
         private const val TCP_FIN = 0x01

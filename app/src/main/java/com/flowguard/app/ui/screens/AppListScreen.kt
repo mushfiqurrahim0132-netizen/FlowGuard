@@ -78,11 +78,12 @@ import com.flowguard.app.ui.components.formatSpeedCapLabel
 import com.flowguard.app.ui.components.glassPressScale
 import com.flowguard.app.ui.theme.FlowGuardColors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private object AppIconCache {
-    private val cache = LruCache<String, ImageBitmap>(240)
+    private val cache = LruCache<String, ImageBitmap>(512)
     fun get(pkg: String): ImageBitmap? = synchronized(cache) { cache.get(pkg) }
     fun put(pkg: String, bmp: ImageBitmap) {
         synchronized(cache) { cache.put(pkg, bmp) }
@@ -91,8 +92,22 @@ private object AppIconCache {
 
 private data class InstalledAppItem(
     val packageName: String,
-    val appName: String
+    val appName: String,
+    // Pre-lowercased once at load time so search/sort never allocate per keystroke.
+    val nameLower: String = appName.lowercase(),
+    val pkgLower: String = packageName.lowercase()
 )
+
+private fun loadAppIcon(pm: PackageManager, pkg: String): ImageBitmap? {
+    AppIconCache.get(pkg)?.let { return it }
+    return try {
+        val bmp = pm.getApplicationIcon(pkg).toBitmap(width = 84, height = 84).asImageBitmap()
+        AppIconCache.put(pkg, bmp)
+        bmp
+    } catch (_: Throwable) {
+        null
+    }
+}
 
 @Composable
 fun AppListScreen(
@@ -116,20 +131,32 @@ fun AppListScreen(
         isLoading = false
     }
 
+    // Warm the icon cache in the background so fast scrolling never waits on icon decoding.
+    LaunchedEffect(installedApps) {
+        if (installedApps.isEmpty()) return@LaunchedEffect
+        withContext(Dispatchers.IO) {
+            for (app in installedApps) {
+                ensureActive()
+                if (AppIconCache.get(app.packageName) == null) {
+                    loadAppIcon(packageManager, app.packageName)
+                }
+            }
+        }
+    }
+
     val filteredApps by remember(installedApps, searchQuery, config.appRules) {
         derivedStateOf {
             val q = searchQuery.trim().lowercase()
             val list = if (q.isEmpty()) {
                 installedApps
             } else {
-                installedApps.filter {
-                    it.appName.lowercase().contains(q) || it.packageName.lowercase().contains(q)
-                }
+                installedApps.filter { it.nameLower.contains(q) || it.pkgLower.contains(q) }
             }
-            list.sortedWith(
-                compareByDescending<InstalledAppItem> { config.appRules.containsKey(it.packageName) }
-                    .thenBy { it.appName.lowercase() }
-            )
+            // installedApps is already sorted by name, so a stable partition gives
+            // "apps with rules first, then alphabetical" without re-sorting.
+            val rules = config.appRules
+            val (withRule, withoutRule) = list.partition { rules.containsKey(it.packageName) }
+            withRule + withoutRule
         }
     }
 
@@ -309,17 +336,7 @@ private fun AppRuleRowCard(
     val cachedIcon = remember(app.packageName) { AppIconCache.get(app.packageName) }
     val iconBitmap by produceState<ImageBitmap?>(initialValue = cachedIcon, app.packageName) {
         if (value == null) {
-            value = withContext(Dispatchers.IO) {
-                try {
-                    val bmp = packageManager.getApplicationIcon(app.packageName)
-                        .toBitmap(width = 84, height = 84)
-                        .asImageBitmap()
-                    AppIconCache.put(app.packageName, bmp)
-                    bmp
-                } catch (_: Throwable) {
-                    null
-                }
-            }
+            value = withContext(Dispatchers.IO) { loadAppIcon(packageManager, app.packageName) }
         }
     }
 
@@ -615,5 +632,5 @@ private fun loadUserApps(
         }
         result.add(InstalledAppItem(packageName = info.packageName, appName = label))
     }
-    return result.sortedBy { it.appName.lowercase() }
+    return result.sortedBy { it.nameLower }
 }
