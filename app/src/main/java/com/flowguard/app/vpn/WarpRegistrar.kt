@@ -1,5 +1,6 @@
 package com.flowguard.app.vpn
 
+import android.net.Network
 import com.flowguard.app.data.WarpCredentials
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -18,9 +19,9 @@ import java.time.format.DateTimeFormatter
 object WarpRegistrar {
 
     private val API_TARGETS = listOf(
-        "https://api.cloudflareclient.com/v0a2158/reg" to "a-6.11-2158",
-        "https://api.cloudflareclient.com/v0a2405/reg" to "a-6.15-2405",
         "https://api.cloudflareclient.com/v0a4005/reg" to "a-6.35-4005",
+        "https://api.cloudflareclient.com/v0a2405/reg" to "a-6.15-2405",
+        "https://api.cloudflareclient.com/v0a2158/reg" to "a-6.11-2158",
         "https://api.cloudflareclient.com/v0a2223/reg" to "a-6.12-2223"
     )
 
@@ -28,7 +29,7 @@ object WarpRegistrar {
         .ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'+00:00'")
         .withZone(ZoneOffset.UTC)
 
-    fun registerNewDevice(): Result<WarpCredentials> {
+    fun registerNewDevice(underlyingNetwork: Network? = null): Result<WarpCredentials> {
         return try {
             val privKey = WireGuardCrypto.generatePrivateKey()
             val pubKey = WireGuardCrypto.publicKeyFromPrivate(privKey)
@@ -42,7 +43,7 @@ object WarpRegistrar {
                 put("tos", TOS_FORMATTER.format(Instant.now()))
                 put("warp_enabled", true)
                 put("type", "Android")
-                put("model", "Pixel 7")
+                put("model", "Pixel 8")
                 put("locale", "en_US")
             }.toString()
 
@@ -51,7 +52,13 @@ object WarpRegistrar {
             for ((endpointUrl, clientVer) in API_TARGETS) {
                 var conn: HttpURLConnection? = null
                 try {
-                    conn = (URL(endpointUrl).openConnection() as HttpURLConnection).apply {
+                    val url = URL(endpointUrl)
+                    val opened = try {
+                        underlyingNetwork?.openConnection(url) ?: url.openConnection()
+                    } catch (_: Throwable) {
+                        url.openConnection()
+                    }
+                    conn = (opened as HttpURLConnection).apply {
                         requestMethod = "POST"
                         connectTimeout = 9_000
                         readTimeout = 9_000

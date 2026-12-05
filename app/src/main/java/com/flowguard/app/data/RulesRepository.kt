@@ -101,7 +101,9 @@ data class FlowGuardConfig(
     val encryptionMode: EncryptionMode = EncryptionMode.WARP_AUTO,
     val warpCredentials: WarpCredentials = WarpCredentials(),
     val customWireGuard: CustomWireGuardConfig = CustomWireGuardConfig(),
-    val autoStartOnBoot: Boolean = false
+    val autoStartOnBoot: Boolean = false,
+    val standaloneSpeedMeterEnabled: Boolean = false,
+    val hideSpeedMeterWhenOffline: Boolean = true
 )
 
 class RulesRepository private constructor(private val context: Context) {
@@ -118,6 +120,8 @@ class RulesRepository private constructor(private val context: Context) {
         val WARP_CREDS_JSON = stringPreferencesKey("warp_creds_json")
         val CUSTOM_WG_JSON = stringPreferencesKey("custom_wg_json")
         val AUTO_START_ON_BOOT = booleanPreferencesKey("auto_start_on_boot")
+        val STANDALONE_SPEED_METER_ENABLED = booleanPreferencesKey("standalone_speed_meter_enabled")
+        val HIDE_SPEED_METER_WHEN_OFFLINE = booleanPreferencesKey("hide_speed_meter_when_offline")
         val USAGE_EPOCH_DAY = longPreferencesKey("usage_epoch_day")
         val USAGE_WIFI_RX = longPreferencesKey("usage_wifi_rx")
         val USAGE_WIFI_TX = longPreferencesKey("usage_wifi_tx")
@@ -153,7 +157,9 @@ class RulesRepository private constructor(private val context: Context) {
             encryptionMode = mode,
             warpCredentials = parseWarpCredentials(prefs[Keys.WARP_CREDS_JSON]),
             customWireGuard = parseCustomWireGuard(prefs[Keys.CUSTOM_WG_JSON]),
-            autoStartOnBoot = prefs[Keys.AUTO_START_ON_BOOT] ?: false
+            autoStartOnBoot = prefs[Keys.AUTO_START_ON_BOOT] ?: false,
+            standaloneSpeedMeterEnabled = prefs[Keys.STANDALONE_SPEED_METER_ENABLED] ?: false,
+            hideSpeedMeterWhenOffline = prefs[Keys.HIDE_SPEED_METER_WHEN_OFFLINE] ?: true
         )
     }.distinctUntilChanged()
 
@@ -253,6 +259,18 @@ class RulesRepository private constructor(private val context: Context) {
     suspend fun setEncryptionMode(mode: EncryptionMode) {
         context.dataStore.edit { prefs ->
             prefs[Keys.ENCRYPTION_MODE] = mode.name
+        }
+    }
+
+    suspend fun setStandaloneSpeedMeterEnabled(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.STANDALONE_SPEED_METER_ENABLED] = enabled
+        }
+    }
+
+    suspend fun setHideSpeedMeterWhenOffline(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.HIDE_SPEED_METER_WHEN_OFFLINE] = enabled
         }
     }
 

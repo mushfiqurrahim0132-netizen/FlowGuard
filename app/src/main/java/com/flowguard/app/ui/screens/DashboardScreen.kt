@@ -34,6 +34,8 @@ import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.CellTower
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -44,8 +46,10 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -84,6 +88,7 @@ import com.flowguard.app.network.EncryptionState
 import com.flowguard.app.network.EncryptionStatus
 import com.flowguard.app.network.NetworkMonitor
 import com.flowguard.app.ui.components.DeveloperFooterBadge
+import com.flowguard.app.ui.components.FastGlassToggleSwitch
 import com.flowguard.app.ui.components.GlassTickSlider
 import com.flowguard.app.ui.components.GlassToggleSwitch
 import com.flowguard.app.ui.components.LiquidGlassSegmentedControl
@@ -105,6 +110,8 @@ fun DashboardScreen(
     onToggleShaper: (Boolean) -> Unit,
     onToggleEncryption: (Boolean) -> Unit,
     onReconnectEncryption: () -> Unit,
+    onToggleStandaloneSpeedMeter: (Boolean) -> Unit,
+    onToggleHideWhenOffline: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val config by rulesRepository.configFlow.collectAsStateWithLifecycle(initialValue = FlowGuardConfig())
@@ -127,7 +134,6 @@ fun DashboardScreen(
 
     var showCustomWgDialog by remember { mutableStateOf(false) }
 
-    // Ground-truth runtime encryption state (prevents stale ON switches after kill/reboot)
     val isEncryptionOn = encryptionStatus.state == EncryptionState.CONNECTED ||
         encryptionStatus.state == EncryptionState.HANDSHAKING ||
         encryptionStatus.state == EncryptionState.REGISTERING
@@ -194,7 +200,19 @@ fun DashboardScreen(
             )
         }
 
-        // Isolated Live Speed Gauge — 500ms speed ticks ONLY recompose this card, keeping scrolling 120fps!
+        // Switch 3: Standalone Status-Bar Live Speed Meter (No VPN Icon + Offline Auto-Hide)
+        item(key = "standalone_speed_meter_card") {
+            StandaloneSpeedMeterCard(
+                networkMonitor = networkMonitor,
+                networkType = networkType,
+                prefEnabled = config.standaloneSpeedMeterEnabled,
+                hideWhenOffline = config.hideSpeedMeterWhenOffline,
+                onToggleMeter = onToggleStandaloneSpeedMeter,
+                onToggleHideWhenOffline = onToggleHideWhenOffline
+            )
+        }
+
+        // Isolated Live Speed Gauge — ticks ONLY recompose this card, keeping scrolling 120fps!
         item(key = "live_gauge") {
             LiveSpeedGaugeCard(networkMonitor = networkMonitor)
         }
@@ -248,28 +266,221 @@ fun DashboardScreen(
 }
 
 @Composable
+private fun StandaloneSpeedMeterCard(
+    networkMonitor: NetworkMonitor,
+    networkType: NetworkType,
+    prefEnabled: Boolean,
+    hideWhenOffline: Boolean,
+    onToggleMeter: (Boolean) -> Unit,
+    onToggleHideWhenOffline: (Boolean) -> Unit
+) {
+    val speedStats by networkMonitor.speedStats.collectAsStateWithLifecycle()
+    val isVpnActive = speedStats.isServiceRunning
+    val isMeterRunning = speedStats.isSpeedMeterRunning
+    val isChecked = isMeterRunning || (prefEnabled && isVpnActive)
+    val isOfflineHidden = isMeterRunning && networkType == NetworkType.NONE && hideWhenOffline
+
+    val accent = FlowGuardColors.WarpCyan
+    val badgeBg by animateColorAsState(
+        targetValue = if (isChecked) accent.copy(alpha = 0.22f) else Color(0xFF1A202D),
+        label = "meterBadgeBg"
+    )
+
+    SmokedGlassCard(
+        accentGlow = if (isMeterRunning && !isOfflineHidden) accent else null,
+        shimmerTrigger = isMeterRunning,
+        modifier = Modifier.animateContentSize(animationSpec = spring())
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(badgeBg)
+                            .border(
+                                1.dp,
+                                if (isChecked) accent.copy(alpha = 0.55f) else FlowGuardColors.GlassBorderMid,
+                                CircleShape
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Speed,
+                            contentDescription = "Status Bar Speed Meter",
+                            tint = if (isChecked) accent else FlowGuardColors.TextSecondary,
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(14.dp))
+
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "Live Speed Meter",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = TextStyle(
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = FlowGuardColors.TextPrimary
+                                )
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(
+                                        when {
+                                            isOfflineHidden -> Color(0x55222938)
+                                            isMeterRunning -> accent.copy(alpha = 0.22f)
+                                            isChecked && isVpnActive -> FlowGuardColors.TealAccent.copy(alpha = 0.20f)
+                                            else -> Color(0x55222938)
+                                        }
+                                    )
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = when {
+                                        isOfflineHidden -> "HIDDEN"
+                                        isMeterRunning -> "NO VPN"
+                                        isChecked && isVpnActive -> "STANDBY"
+                                        else -> "NO VPN"
+                                    },
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    style = TextStyle(
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 0.6.sp,
+                                        color = when {
+                                            isOfflineHidden -> FlowGuardColors.TextMuted
+                                            isMeterRunning -> accent
+                                            isChecked && isVpnActive -> FlowGuardColors.TealSoft
+                                            else -> FlowGuardColors.TextMuted
+                                        }
+                                    )
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Text(
+                            text = when {
+                                isOfflineHidden -> "Hidden while offline • Auto-shows on reconnect"
+                                isMeterRunning -> "Status bar speed active • Works with other VPNs"
+                                isChecked && isVpnActive -> "Auto-takes over when Speed Control & VPN turn off"
+                                else -> "Show real-time speed without VPN icon"
+                            },
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            style = TextStyle(
+                                fontSize = 12.sp,
+                                color = FlowGuardColors.TextSecondary
+                            )
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                GlassToggleSwitch(
+                    checked = isChecked,
+                    onCheckedChange = onToggleMeter,
+                    activeColor = accent,
+                    checkedIcon = Icons.Rounded.Speed,
+                    uncheckedIcon = Icons.Rounded.PowerSettingsNew
+                )
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0x551B2230))
+                    .border(1.dp, FlowGuardColors.GlassBorderDim, RoundedCornerShape(14.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.WifiOff,
+                        contentDescription = "Hide when offline",
+                        tint = if (hideWhenOffline) FlowGuardColors.TealSoft else FlowGuardColors.TextMuted,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Column {
+                        Text(
+                            text = "Hide When Offline",
+                            style = TextStyle(
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = FlowGuardColors.TextPrimary
+                            )
+                        )
+                        Text(
+                            text = "Only display speed when internet is connected",
+                            style = TextStyle(
+                                fontSize = 10.sp,
+                                color = FlowGuardColors.TextMuted
+                            )
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                FastGlassToggleSwitch(
+                    checked = hideWhenOffline,
+                    onCheckedChange = onToggleHideWhenOffline,
+                    activeColor = FlowGuardColors.TealAccent,
+                    checkedIcon = Icons.Rounded.Check,
+                    uncheckedIcon = Icons.Rounded.Close
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun LiveSpeedGaugeCard(networkMonitor: NetworkMonitor) {
     val speedStats by networkMonitor.speedStats.collectAsStateWithLifecycle()
+    val isActive = speedStats.isAnyMonitorActive
     val dlHistory = remember { mutableStateListOf<Long>().apply { repeat(36) { add(0L) } } }
     val ulHistory = remember { mutableStateListOf<Long>().apply { repeat(36) { add(0L) } } }
 
     LaunchedEffect(speedStats) {
         dlHistory.removeAt(0)
-        dlHistory.add(if (speedStats.isServiceRunning) speedStats.downloadBytesPerSec else 0L)
+        dlHistory.add(if (speedStats.isAnyMonitorActive) speedStats.downloadBytesPerSec else 0L)
         ulHistory.removeAt(0)
-        ulHistory.add(if (speedStats.isServiceRunning) speedStats.uploadBytesPerSec else 0L)
+        ulHistory.add(if (speedStats.isAnyMonitorActive) speedStats.uploadBytesPerSec else 0L)
     }
 
     SmokedGlassCard(
-        accentGlow = if (speedStats.isServiceRunning) FlowGuardColors.TealAccent else null,
-        shimmerTrigger = speedStats.isServiceRunning
+        accentGlow = if (isActive) FlowGuardColors.TealAccent else null,
+        shimmerTrigger = isActive
     ) {
         LiveSpeedGaugeAndSparkline(
             dlBytesPerSec = speedStats.downloadBytesPerSec,
             ulBytesPerSec = speedStats.uploadBytesPerSec,
             dlHistory = dlHistory,
             ulHistory = ulHistory,
-            isActive = speedStats.isServiceRunning
+            isActive = isActive
         )
     }
 }
@@ -280,7 +491,7 @@ private fun DashboardHeaderSection(
     networkMonitor: NetworkMonitor
 ) {
     val speedStats by networkMonitor.speedStats.collectAsStateWithLifecycle()
-    val isAnyActive = speedStats.isServiceRunning
+    val isAnyActive = speedStats.isAnyMonitorActive
 
     Row(
         modifier = Modifier
@@ -637,7 +848,6 @@ private fun IndependentEncryptionCard(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Liquid Glass sliding switcher: 1.1.1.1 WARP <-> Custom WireGuard
             LiquidGlassSegmentedControl(
                 selectedIndex = if (selectedMode == EncryptionMode.WARP_AUTO) 0 else 1,
                 leftLabel = if (isConnected && selectedMode == EncryptionMode.WARP_AUTO) "1.1.1.1 WARP •" else "1.1.1.1 WARP",
@@ -881,7 +1091,7 @@ private fun CustomWireGuardConfigDialog(
                                         endpoint = endpoint.trim(),
                                         localIpv4 = localIp.trim().ifBlank { "10.0.0.2" },
                                         dnsServer = "1.1.1.1",
-                                        mtu = mtuText.toIntOrNull()?.coerceIn(1200, 1420) ?: 1280
+                                        mtu = mtuText.toIntOrNull()?.coerceIn(1200, 1280) ?: 1280
                                     )
                                 )
                             }
@@ -1017,7 +1227,6 @@ private fun GlobalLimitsControlCard(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Liquid Glass sliding switcher: Wi-Fi <-> Mobile Data
             LiquidGlassSegmentedControl(
                 selectedIndex = if (isWifi) 0 else 1,
                 leftLabel = if (activeNetwork == NetworkType.WIFI) "Wi-Fi •" else "Wi-Fi",
@@ -1315,7 +1524,7 @@ private fun DailyUsageSummaryCard(
 @Composable
 private fun SessionUsageCaption(networkMonitor: NetworkMonitor) {
     val speedStats by networkMonitor.speedStats.collectAsStateWithLifecycle()
-    if (speedStats.isServiceRunning) {
+    if (speedStats.isAnyMonitorActive) {
         Spacer(modifier = Modifier.height(10.dp))
         Text(
             text = "Current session: ↓ ${formatBytesTotal(speedStats.totalSessionRxBytes)}  ↑ ${formatBytesTotal(speedStats.totalSessionTxBytes)}",

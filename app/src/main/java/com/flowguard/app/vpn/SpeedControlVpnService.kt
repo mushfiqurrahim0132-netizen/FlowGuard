@@ -6,16 +6,11 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.Typeface
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
-import androidx.core.graphics.drawable.IconCompat
+import androidx.core.content.ContextCompat
 import com.flowguard.app.MainActivity
 import com.flowguard.app.data.EncryptionMode
 import com.flowguard.app.data.FlowGuardConfig
@@ -23,7 +18,9 @@ import com.flowguard.app.data.NetworkType
 import com.flowguard.app.data.RulesRepository
 import com.flowguard.app.network.EncryptionState
 import com.flowguard.app.network.EncryptionStatus
+import com.flowguard.app.network.LiveSpeedService
 import com.flowguard.app.network.NetworkMonitor
+import com.flowguard.app.network.SpeedNotificationHelper
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -35,7 +32,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.InetAddress
-import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -51,7 +47,8 @@ class SpeedControlVpnService : VpnService() {
         private const val CHANNEL_ID = "flowguard_vpn_status"
         private const val NOTIFICATION_ID = 1001
         private const val USAGE_FLUSH_INTERVAL_MS = 5_000L
-        private const val TUN_MTU = 1500
+        // Unified 1280 MTU prevents QUIC/HTTP3 & post-quantum TLS fragmentation drops inside WARP
+        private const val TUN_MTU = 1280
         private const val WG_MTU = 1280
     }
 
@@ -89,19 +86,6 @@ class SpeedControlVpnService : VpnService() {
     private val pendingUsageTx = AtomicLong(0L)
     private val lastUsageFlushMs = AtomicLong(0L)
 
-    private val valuePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        textSize = 34f
-        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        textAlign = Paint.Align.CENTER
-    }
-    private val unitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        textSize = 20f
-        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        textAlign = Paint.Align.CENTER
-    }
-
     override fun onCreate() {
         super.onCreate()
         rulesRepository = RulesRepository.getInstance(applicationContext)
@@ -126,7 +110,10 @@ class SpeedControlVpnService : VpnService() {
                 ACTION_STOP_ALL -> {
                     shaperDesired.set(false)
                     encryptionDesired.set(false)
-                    stopAllServices(preserveEncryptionStatus = false)
+                    serviceScope.launch {
+                        rulesRepository?.setStandaloneSpeedMeterEnabled(false)
+                    }
+                    stopAllServices(preserveEncryptionStatus = false, handoffToStandaloneMeter = false)
                     stopSelf()
                     return START_NOT_STICKY
                 }
@@ -144,7 +131,7 @@ class SpeedControlVpnService : VpnService() {
                     if (encryptionDesired.get() && isServiceActive.get()) {
                         startOrReloadEncryption()
                     } else if (!shaperDesired.get() && !encryptionDesired.get()) {
-                        stopAllServices(preserveEncryptionStatus = false)
+                        stopAllServices(preserveEncryptionStatus = false, handoffToStandaloneMeter = true)
                         stopSelf()
                         return START_NOT_STICKY
                     }
@@ -177,13 +164,13 @@ class SpeedControlVpnService : VpnService() {
     override fun onRevoke() {
         shaperDesired.set(false)
         encryptionDesired.set(false)
-        stopAllServices(preserveEncryptionStatus = false)
+        stopAllServices(preserveEncryptionStatus = false, handoffToStandaloneMeter = true)
         stopSelf()
         super.onRevoke()
     }
 
     override fun onDestroy() {
-        stopAllServices(preserveEncryptionStatus = true)
+        stopAllServices(preserveEncryptionStatus = true, handoffToStandaloneMeter = false)
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -211,12 +198,44 @@ class SpeedControlVpnService : VpnService() {
         }
     }
 
+    private fun stopStandaloneSpeedMeterIfRunning() {
+        if (networkMonitor?.speedStats?.value?.isSpeedMeterRunning == true) {
+            try {
+                val stopIntent = Intent(this, LiveSpeedService::class.java).apply {
+                    action = LiveSpeedService.ACTION_STOP_FOR_VPN
+                }
+                startService(stopIntent)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun maybeHandOffToStandaloneSpeedMeter() {
+        val repo = rulesRepository ?: return
+        serviceScope.launch {
+            val cfg = try {
+                repo.configFlow.first()
+            } catch (_: Throwable) {
+                return@launch
+            }
+            if (cfg.standaloneSpeedMeterEnabled && !isServiceActive.get()) {
+                try {
+                    val startIntent = Intent(applicationContext, LiveSpeedService::class.java).apply {
+                        action = LiveSpeedService.ACTION_START
+                    }
+                    ContextCompat.startForegroundService(applicationContext, startIntent)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
     private fun applyDesiredFeatureStates() {
         val wantShaper = shaperDesired.get()
         val wantEncryption = encryptionDesired.get()
 
         if (!wantShaper && !wantEncryption) {
-            stopAllServices(preserveEncryptionStatus = false)
+            stopAllServices(preserveEncryptionStatus = false, handoffToStandaloneMeter = true)
             stopSelf()
             return
         }
@@ -240,7 +259,6 @@ class SpeedControlVpnService : VpnService() {
         }
 
         packetRouter?.setShaperActive(wantShaper)
-        // Immediately reflect shaper state in UI without waiting 500ms for the next stats tick
         networkMonitor?.setRuntimeFlags(isServiceRunning = true, isShaperActive = wantShaper)
 
         if (wantEncryption) {
@@ -263,6 +281,7 @@ class SpeedControlVpnService : VpnService() {
         val repo = rulesRepository ?: return false
 
         monitor.startMonitoring()
+        stopStandaloneSpeedMeterIfRunning()
         ensureForegroundNotification()
 
         val pfd = establishVpnInterface()
@@ -314,13 +333,13 @@ class SpeedControlVpnService : VpnService() {
             }
         }
 
-        // Automatically re-bind WireGuard UDP socket when switching between Wi-Fi and Mobile Data
+        // Automatically handle Wi-Fi <-> Mobile Data handoff for BOTH WARP and Direct Mode
         networkHandoffJob?.cancel()
         networkHandoffJob = serviceScope.launch {
             var lastNet = monitor.networkType.value
             monitor.networkType.collect { netType ->
-                if (netType != NetworkType.NONE && netType != lastNet && encryptionDesired.get()) {
-                    packetRouter?.rebindWireGuardSocket()
+                if (netType != NetworkType.NONE && netType != lastNet) {
+                    packetRouter?.onNetworkChanged()
                 }
                 lastNet = netType
             }
@@ -382,7 +401,7 @@ class SpeedControlVpnService : VpnService() {
                                 )
                             )
                             val regResult = withContext(Dispatchers.IO) {
-                                WarpRegistrar.registerNewDevice()
+                                WarpRegistrar.registerNewDevice(monitor.getActiveUnderlyingNetwork())
                             }
                             if (regResult.isFailure) {
                                 val errMsg = regResult.exceptionOrNull()?.message ?: "WARP registration failed"
@@ -417,8 +436,14 @@ class SpeedControlVpnService : VpnService() {
                             "188.114.96.1" to 2408,
                             "188.114.97.1" to 4500,
                             "188.114.98.1" to 854,
+                            "188.114.99.1" to 894,
+                            "162.159.192.1" to 908,
+                            "162.159.193.1" to 1074,
+                            "162.159.195.1" to 2371,
+                            "188.114.96.1" to 7156,
                             primaryHost to 859,
-                            primaryHost to 894
+                            primaryHost to 894,
+                            primaryHost to 946
                         )
 
                         WireGuardParams(
@@ -469,7 +494,7 @@ class SpeedControlVpnService : VpnService() {
                             fallbackEndpoints = emptyList(),
                             localIpv4Bytes = localIp,
                             reservedBytes = byteArrayOf(0, 0, 0),
-                            mtu = custom.mtu.coerceIn(1200, 1420),
+                            mtu = custom.mtu.coerceIn(1200, 1280),
                             label = "WireGuard"
                         )
                     }
@@ -515,13 +540,15 @@ class SpeedControlVpnService : VpnService() {
             )
         )
         if (!shaperDesired.get()) {
-            // Preserve the ERROR status so the user can read why it failed!
-            stopAllServices(preserveEncryptionStatus = true)
+            stopAllServices(preserveEncryptionStatus = true, handoffToStandaloneMeter = true)
             stopSelf()
         }
     }
 
-    private fun stopAllServices(preserveEncryptionStatus: Boolean) {
+    private fun stopAllServices(
+        preserveEncryptionStatus: Boolean,
+        handoffToStandaloneMeter: Boolean
+    ) {
         val wasActive = isServiceActive.compareAndSet(true, false)
         encryptionConnectJob?.cancel()
         encryptionConnectJob = null
@@ -547,6 +574,10 @@ class SpeedControlVpnService : VpnService() {
             }
         }
         safeStopForeground()
+
+        if (handoffToStandaloneMeter) {
+            maybeHandOffToStandaloneSpeedMeter()
+        }
     }
 
     private fun establishVpnInterface(): ParcelFileDescriptor? {
@@ -559,7 +590,7 @@ class SpeedControlVpnService : VpnService() {
                 .addAddress("fd00:1:fd00:1::2", 128)
                 .addRoute("::", 0)
                 .addDnsServer("1.1.1.1")
-                .addDnsServer("8.8.8.8")
+                .addDnsServer("1.0.0.1")
                 .addDisallowedApplication(packageName)
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -631,30 +662,6 @@ class SpeedControlVpnService : VpnService() {
         notificationManager?.createNotificationChannel(channel)
     }
 
-    private fun createSpeedStatusBarIcon(totalBytesPerSec: Long): IconCompat {
-        val (topText, bottomText) = when {
-            totalBytesPerSec < 1024L -> totalBytesPerSec.toString() to "B/s"
-            totalBytesPerSec < 1024L * 1024L -> {
-                val kb = totalBytesPerSec / 1024.0
-                val str = if (kb >= 100.0) String.format(Locale.US, "%.0f", kb)
-                else String.format(Locale.US, "%.1f", kb)
-                str to "KB/s"
-            }
-            else -> {
-                val mb = totalBytesPerSec / (1024.0 * 1024.0)
-                val str = if (mb >= 10.0) String.format(Locale.US, "%.0f", mb)
-                else String.format(Locale.US, "%.1f", mb)
-                str to "MB/s"
-            }
-        }
-
-        val bitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-        canvas.drawText(topText, 32f, 34f, valuePaint)
-        canvas.drawText(bottomText, 32f, 58f, unitPaint)
-        return IconCompat.createWithBitmap(bitmap)
-    }
-
     private fun buildNotification(
         networkType: NetworkType,
         dlBps: Long,
@@ -696,11 +703,11 @@ class SpeedControlVpnService : VpnService() {
         }.joinToString(" + ").ifBlank { "FlowGuard" }
 
         val totalSpeed = dlBps + ulBps
-        val speedLine = "$networkLabel • ↓ ${formatRate(dlBps)}  ↑ ${formatRate(ulBps)}"
+        val speedLine = "$networkLabel • ↓ ${SpeedNotificationHelper.formatRate(dlBps)}  ↑ ${SpeedNotificationHelper.formatRate(ulBps)}"
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(createSpeedStatusBarIcon(totalSpeed))
-            .setContentTitle("$modeTag • ${formatRate(totalSpeed)}")
+            .setSmallIcon(SpeedNotificationHelper.createSpeedStatusBarIcon(totalSpeed))
+            .setContentTitle("$modeTag • ${SpeedNotificationHelper.formatRate(totalSpeed)}")
             .setContentText(speedLine)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -709,13 +716,5 @@ class SpeedControlVpnService : VpnService() {
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop All", stopIntent)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .build()
-    }
-
-    private fun formatRate(bytesPerSec: Long): String {
-        return when {
-            bytesPerSec < 1024L -> "$bytesPerSec B/s"
-            bytesPerSec < 1024L * 1024L -> String.format(Locale.US, "%.1f KB/s", bytesPerSec / 1024.0)
-            else -> String.format(Locale.US, "%.2f MB/s", bytesPerSec / (1024.0 * 1024.0))
-        }
     }
 }

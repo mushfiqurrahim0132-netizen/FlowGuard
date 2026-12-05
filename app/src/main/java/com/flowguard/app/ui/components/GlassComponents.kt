@@ -820,7 +820,7 @@ fun DeveloperFooterBadge(modifier: Modifier = Modifier) {
         }
         Spacer(modifier = Modifier.height(4.dp))
         Text(
-            text = "FlowGuard • NetPulse v1.6",
+            text = "FlowGuard • NetPulse v1.7",
             style = TextStyle(fontSize = 10.sp, color = FlowGuardColors.TextMuted)
         )
     }

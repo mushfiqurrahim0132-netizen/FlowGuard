@@ -36,8 +36,12 @@ data class SpeedStats(
     val totalSessionTxBytes: Long = 0L,
     val droppedIpv6Packets: Long = 0L,
     val isServiceRunning: Boolean = false,
-    val isShaperActive: Boolean = false
-)
+    val isShaperActive: Boolean = false,
+    val isSpeedMeterRunning: Boolean = false
+) {
+    val isAnyMonitorActive: Boolean
+        get() = isServiceRunning || isSpeedMeterRunning
+}
 
 class NetworkMonitor private constructor(context: Context) {
 
@@ -105,7 +109,7 @@ class NetworkMonitor private constructor(context: Context) {
 
     /**
      * Returns the currently preferred physical (non-VPN) Android Network (Wi-Fi preferred over Cellular)
-     * so protected UDP/WireGuard sockets bind directly to the real uplink interface.
+     * so protected UDP/TCP/WireGuard sockets bind directly to the real uplink interface.
      */
     fun getActiveUnderlyingNetwork(): Network? {
         var wifiNet: Network? = null
@@ -137,14 +141,43 @@ class NetworkMonitor private constructor(context: Context) {
             totalSessionTxBytes = totalSessionTxBytes.coerceAtLeast(0L),
             droppedIpv6Packets = droppedIpv6Packets.coerceAtLeast(0L),
             isServiceRunning = isServiceRunning,
-            isShaperActive = isShaperActive
+            isShaperActive = isShaperActive,
+            isSpeedMeterRunning = if (isServiceRunning) false else _speedStats.value.isSpeedMeterRunning
         )
+    }
+
+    fun updateStandaloneSpeedStats(
+        downloadBytesPerSec: Long,
+        uploadBytesPerSec: Long,
+        totalSessionRxBytes: Long,
+        totalSessionTxBytes: Long,
+        isSpeedMeterRunning: Boolean
+    ) {
+        val current = _speedStats.value
+        if (current.isServiceRunning) return
+        _speedStats.value = current.copy(
+            downloadBytesPerSec = downloadBytesPerSec.coerceAtLeast(0L),
+            uploadBytesPerSec = uploadBytesPerSec.coerceAtLeast(0L),
+            totalSessionRxBytes = totalSessionRxBytes.coerceAtLeast(0L),
+            totalSessionTxBytes = totalSessionTxBytes.coerceAtLeast(0L),
+            isSpeedMeterRunning = isSpeedMeterRunning
+        )
+    }
+
+    fun setSpeedMeterStopped() {
+        val current = _speedStats.value
+        if (current.isServiceRunning) {
+            _speedStats.value = current.copy(isSpeedMeterRunning = false)
+        } else {
+            _speedStats.value = SpeedStats(isServiceRunning = false, isShaperActive = false, isSpeedMeterRunning = false)
+        }
     }
 
     fun setRuntimeFlags(isServiceRunning: Boolean, isShaperActive: Boolean) {
         _speedStats.value = _speedStats.value.copy(
             isServiceRunning = isServiceRunning,
-            isShaperActive = isShaperActive
+            isShaperActive = isShaperActive,
+            isSpeedMeterRunning = if (isServiceRunning) false else _speedStats.value.isSpeedMeterRunning
         )
     }
 
@@ -153,7 +186,12 @@ class NetworkMonitor private constructor(context: Context) {
     }
 
     fun setServiceStopped(preserveEncryptionStatus: Boolean = false) {
-        _speedStats.value = SpeedStats(isServiceRunning = false, isShaperActive = false)
+        val keepMeter = _speedStats.value.isSpeedMeterRunning
+        _speedStats.value = SpeedStats(
+            isServiceRunning = false,
+            isShaperActive = false,
+            isSpeedMeterRunning = keepMeter
+        )
         if (!preserveEncryptionStatus) {
             _encryptionStatus.value = EncryptionStatus(state = EncryptionState.OFF)
         }

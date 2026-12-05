@@ -35,8 +35,9 @@ data class WireGuardParams(
  *   WARP's 3-byte client_id into bytes [1..3], matching BoringTun / sing-box / wireguard-go spec.
  * - Explicitly binds local ephemeral UDP port, calls VpnService.protect(), AND binds to the active
  *   physical Wi-Fi/Mobile Network so packets always bypass the TUN interface cleanly.
- * - Parallel Fast Race Probing: probes multiple Cloudflare WARP endpoints & ports simultaneously
- *   (both with client_id and [0,0,0] fallback) — first responder wins in ~50-200ms!
+ * - Parallel Fast Race Probing & Dead-Endpoint Failover: races multiple Cloudflare WARP endpoints
+ *   & ports simultaneously and automatically fails over if the active UDP route stalls mid-session.
+ * - Rewrites both outer IPv4 headers and inner ICMP quoted IPv4 headers for reliable Path MTU Discovery.
  */
 class WireGuardTunnel(
     private val params: WireGuardParams,
@@ -55,7 +56,9 @@ class WireGuardTunnel(
 
         private const val KEEPALIVE_MS = 20_000L
         private const val REKEY_AFTER_MS = 120_000L
-        private const val WAVE_RETRY_MS = 1_600L
+        private const val REKEY_FAILOVER_TIMEOUT_MS = 4_500L
+        private const val DEAD_PEER_SILENCE_MS = 25_000L
+        private const val WAVE_RETRY_MS = 1_500L
         private const val SELECT_TIMEOUT_MS = 250L
         private const val SOCKET_BUF_SIZE = 2 * 1024 * 1024
         private const val WAVE_SIZE = 6
@@ -115,6 +118,8 @@ class WireGuardTunnel(
     private var lastInboundMs: Long = 0L
     @Volatile
     private var lastWaveSentMs: Long = 0L
+    @Volatile
+    private var rekeySentAtMs: Long = 0L
 
     @Volatile
     private var prevRecvKey: ByteArray? = null
@@ -183,7 +188,7 @@ class WireGuardTunnel(
 
         val ipCopy = packet.copyOf(length)
         rewriteIpv4Address(ipCopy, length, isSource = true, newIp = params.localIpv4Bytes)
-        clampTcpSynMss(ipCopy, length, (params.mtu - 40).coerceIn(1160, 1380))
+        clampTcpSynMss(ipCopy, length, (params.mtu - 40).coerceIn(1160, 1240))
 
         val paddedLen = (length + 15) and 15.inv()
         val plaintext = if (paddedLen == length) ipCopy else ipCopy.copyOf(paddedLen)
@@ -227,7 +232,6 @@ class WireGuardTunnel(
         return try {
             val ch = DatagramChannel.open().apply {
                 configureBlocking(false)
-                // Explicitly bind ephemeral local port BEFORE protect() so Android applies SO_MARK reliably
                 socket().bind(InetSocketAddress(0))
                 try {
                     socket().receiveBufferSize = SOCKET_BUF_SIZE
@@ -239,7 +243,6 @@ class WireGuardTunnel(
                 ch.close()
                 return false
             }
-            // Also bind directly to the active physical Wi-Fi / Mobile network if available
             val underlyingNet = getActiveNetwork()
             if (underlyingNet != null) {
                 try {
@@ -275,10 +278,6 @@ class WireGuardTunnel(
         return res.size >= 3 && (res[0] != 0.toByte() || res[1] != 0.toByte() || res[2] != 0.toByte())
     }
 
-    /**
-     * Sends a parallel burst of WireGuard handshake initiations across multiple endpoints/ports
-     * so the lowest-latency reachable Cloudflare WARP server responds in <200ms.
-     */
     private fun fireHandshakeWave() {
         val ch = channel ?: return
         if (!ch.isOpen) return
@@ -302,11 +301,9 @@ class WireGuardTunnel(
             val label = "$host:$port"
             if (!sentAny) firstLabel = label
 
-            // Always probe with configured reserved bytes (client_id for WARP)
             sendSingleHandshakeInitiation(ch, ep, label, params.reservedBytes)
             sentAny = true
 
-            // For the first 2 candidates of each wave, also probe with [0, 0, 0] (standard wgcf format)
             if (i < 2 && hasNonZeroReserved(params.reservedBytes)) {
                 sendSingleHandshakeInitiation(ch, ep, label, ZERO_RESERVED)
             }
@@ -341,11 +338,13 @@ class WireGuardTunnel(
             while (running.get()) {
                 if (rebindRequested.compareAndSet(true, false)) {
                     resolvedCache.clear()
+                    rekeySentAtMs = 0L
                     if (openBoundChannel(sel)) {
                         val curEp = activeEndpoint
                         if (isHandshakeEstablished && curEp != null) {
                             channel?.let { ch ->
                                 sendSingleHandshakeInitiation(ch, curEp, activeEndpointLabel, activeReservedBytes)
+                                rekeySentAtMs = SystemClock.elapsedRealtime()
                             }
                         } else {
                             waveIndex = 0
@@ -399,15 +398,26 @@ class WireGuardTunnel(
                         fireHandshakeWave()
                     }
                 } else {
+                    val rekeyTimedOut = rekeySentAtMs > 0L &&
+                        lastHandshakeMs < rekeySentAtMs &&
+                        (now - rekeySentAtMs >= REKEY_FAILOVER_TIMEOUT_MS)
+
                     val needRekey = (now - lastHandshakeMs >= REKEY_AFTER_MS) ||
-                        (lastInboundMs > 0L && now - lastInboundMs >= 40_000L && now - lastOutboundMs < 25_000L)
-                    if (needRekey) {
+                        (lastInboundMs > 0L && now - lastInboundMs >= DEAD_PEER_SILENCE_MS && now - lastOutboundMs < 20_000L)
+
+                    if (rekeyTimedOut) {
+                        // Active route stopped responding — race all fallback endpoints automatically!
+                        fireHandshakeWave()
+                        rekeySentAtMs = now
+                    } else if (needRekey && (rekeySentAtMs == 0L || now - rekeySentAtMs >= REKEY_FAILOVER_TIMEOUT_MS)) {
                         val ep = activeEndpoint
                         val ch = channel
                         if (ep != null && ch != null && ch.isOpen) {
                             sendSingleHandshakeInitiation(ch, ep, activeEndpointLabel, activeReservedBytes)
+                            rekeySentAtMs = now
                         } else {
                             fireHandshakeWave()
+                            rekeySentAtMs = now
                         }
                     } else if (now - lastOutboundMs >= KEEPALIVE_MS) {
                         sendKeepalive()
@@ -457,7 +467,6 @@ class WireGuardTunnel(
             val encTimestamp = WireGuardCrypto.aeadEncrypt(key2, zeroNonce, tai64n, aad = h)
             h = WireGuardCrypto.blake2s(h + encTimestamp)
 
-            // CRITICAL: Build WireGuard initiation with [0, 0, 0] reserved bytes FIRST so MAC1/MAC2 are 100% RFC-valid!
             val packet = ByteArray(148)
             packet[0] = MSG_INITIATION.toByte()
             packet[1] = 0
@@ -477,7 +486,6 @@ class WireGuardTunnel(
                 System.arraycopy(mac2, 0, packet, 132, 16)
             }
 
-            // ONLY AFTER MAC1 & MAC2 are computed, stamp Cloudflare WARP 3-byte client_id into bytes [1..3]
             val resCopy = if (reservedToStamp.size >= 3) reservedToStamp.copyOf(3) else ZERO_RESERVED
             packet[1] = resCopy[0]
             packet[2] = resCopy[1]
@@ -552,6 +560,7 @@ class WireGuardTunnel(
             txCounter.set(0L)
             lastHandshakeMs = now
             lastInboundMs = now
+            rekeySentAtMs = 0L
             pendingHandshakes.clear()
 
             sendKeepalive()
@@ -608,8 +617,46 @@ class WireGuardTunnel(
         if (totalLen < 20 || totalLen > plaintext.size) return
 
         rewriteIpv4Address(plaintext, totalLen, isSource = false, newIp = tunLocalIpBytes)
-        clampTcpSynMss(plaintext, totalLen, (params.mtu - 40).coerceIn(1160, 1380))
+        rewriteIcmpEmbeddedSrcIpIfNeeded(plaintext, totalLen, tunLocalIpBytes)
+        clampTcpSynMss(plaintext, totalLen, (params.mtu - 40).coerceIn(1160, 1240))
         onDecryptedPacket(plaintext, totalLen)
+    }
+
+    /**
+     * For ICMPv4 errors (Dest Unreachable / Fragmentation Needed / Time Exceeded),
+     * rewrite the embedded quoted IPv4 source address back to TUN local IP so Android PMTUD works.
+     */
+    private fun rewriteIcmpEmbeddedSrcIpIfNeeded(pkt: ByteArray, totalLen: Int, newSrcIp: ByteArray) {
+        if ((pkt[9].toInt() and 0xFF) != 1) return
+        val ihl = (pkt[0].toInt() and 0x0F) * 4
+        if (ihl < 20 || totalLen < ihl + 8 + 20) return
+
+        val icmpType = pkt[ihl].toInt() and 0xFF
+        if (icmpType != 3 && icmpType != 11 && icmpType != 12) return
+
+        val embOff = ihl + 8
+        if (((pkt[embOff].toInt() ushr 4) and 0x0F) != 4) return
+
+        val srcOff = embOff + 12
+        val oldHi = ((pkt[srcOff].toInt() and 0xFF) shl 8) or (pkt[srcOff + 1].toInt() and 0xFF)
+        val oldLo = ((pkt[srcOff + 2].toInt() and 0xFF) shl 8) or (pkt[srcOff + 3].toInt() and 0xFF)
+        val newHi = ((newSrcIp[0].toInt() and 0xFF) shl 8) or (newSrcIp[1].toInt() and 0xFF)
+        val newLo = ((newSrcIp[2].toInt() and 0xFF) shl 8) or (newSrcIp[3].toInt() and 0xFF)
+
+        System.arraycopy(newSrcIp, 0, pkt, srcOff, 4)
+
+        val embCsumOff = embOff + 10
+        val oldEmbCsum = ((pkt[embCsumOff].toInt() and 0xFF) shl 8) or (pkt[embCsumOff + 1].toInt() and 0xFF)
+        val newEmbCsum = incrementalChecksumUpdate(oldEmbCsum, oldHi, oldLo, newHi, newLo)
+        pkt[embCsumOff] = ((newEmbCsum ushr 8) and 0xFF).toByte()
+        pkt[embCsumOff + 1] = (newEmbCsum and 0xFF).toByte()
+
+        // Recompute outer ICMP checksum
+        pkt[ihl + 2] = 0
+        pkt[ihl + 3] = 0
+        val icmpCsum = computeChecksum(pkt, ihl, totalLen - ihl)
+        pkt[ihl + 2] = ((icmpCsum ushr 8) and 0xFF).toByte()
+        pkt[ihl + 3] = (icmpCsum and 0xFF).toByte()
     }
 
     private fun sendKeepalive() {

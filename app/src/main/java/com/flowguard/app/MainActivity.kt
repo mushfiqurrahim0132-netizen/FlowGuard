@@ -50,6 +50,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,6 +72,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.flowguard.app.data.RulesRepository
+import com.flowguard.app.network.LiveSpeedService
 import com.flowguard.app.network.NetworkMonitor
 import com.flowguard.app.ui.components.ObsidianAmbientBackdrop
 import com.flowguard.app.ui.screens.AppListScreen
@@ -78,6 +80,7 @@ import com.flowguard.app.ui.screens.DashboardScreen
 import com.flowguard.app.ui.theme.FlowGuardColors
 import com.flowguard.app.ui.theme.FlowGuardTheme
 import com.flowguard.app.vpn.SpeedControlVpnService
+import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.sin
 
@@ -105,6 +108,9 @@ class MainActivity : ComponentActivity() {
                     networkMonitor = networkMonitor,
                     onDispatchServiceAction = { action, enabled ->
                         dispatchVpnAction(action, enabled)
+                    },
+                    onDispatchLiveSpeedAction = { action ->
+                        dispatchLiveSpeedAction(action)
                     }
                 )
             }
@@ -123,9 +129,27 @@ class MainActivity : ComponentActivity() {
                 startService(intent)
             }
         } catch (_: Throwable) {
-            // Only fall back to startForegroundService when activating/reconnecting;
-            // never promote a stop/disable intent to foreground (avoids Android 12+ FGS crash).
             if (enabled || action == SpeedControlVpnService.ACTION_RECONNECT_ENCRYPTION) {
+                try {
+                    ContextCompat.startForegroundService(this, intent)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
+    private fun dispatchLiveSpeedAction(action: String) {
+        val intent = Intent(this, LiveSpeedService::class.java).apply {
+            this.action = action
+        }
+        try {
+            if (action == LiveSpeedService.ACTION_START) {
+                ContextCompat.startForegroundService(this, intent)
+            } else {
+                startService(intent)
+            }
+        } catch (_: Throwable) {
+            if (action == LiveSpeedService.ACTION_START) {
                 try {
                     ContextCompat.startForegroundService(this, intent)
                 } catch (_: Throwable) {
@@ -144,20 +168,23 @@ private enum class FlowGuardRoute(val route: String, val label: String, val icon
 private fun FlowGuardRootApp(
     rulesRepository: RulesRepository,
     networkMonitor: NetworkMonitor,
-    onDispatchServiceAction: (action: String, enabled: Boolean) -> Unit
+    onDispatchServiceAction: (action: String, enabled: Boolean) -> Unit,
+    onDispatchLiveSpeedAction: (action: String) -> Unit
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
+    val scope = rememberCoroutineScope()
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: FlowGuardRoute.DASHBOARD.route
 
-    var pendingAction by remember { mutableStateOf<String?>(null) }
+    var pendingVpnAction by remember { mutableStateOf<String?>(null) }
+    var pendingLiveSpeedStart by remember { mutableStateOf(false) }
 
     val vpnPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        val actionToRun = pendingAction
-        pendingAction = null
+        val actionToRun = pendingVpnAction
+        pendingVpnAction = null
         if (result.resultCode == android.app.Activity.RESULT_OK && actionToRun != null) {
             onDispatchServiceAction(actionToRun, true)
         }
@@ -165,8 +192,25 @@ private fun FlowGuardRootApp(
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
-    ) { _ ->
-        val actionToRun = pendingAction ?: return@rememberLauncherForActivityResult
+    ) { granted ->
+        if (pendingLiveSpeedStart) {
+            pendingLiveSpeedStart = false
+            if (granted) {
+                scope.launch {
+                    rulesRepository.setStandaloneSpeedMeterEnabled(true)
+                }
+                if (!networkMonitor.speedStats.value.isServiceRunning) {
+                    onDispatchLiveSpeedAction(LiveSpeedService.ACTION_START)
+                }
+            } else {
+                scope.launch {
+                    rulesRepository.setStandaloneSpeedMeterEnabled(false)
+                }
+            }
+            return@rememberLauncherForActivityResult
+        }
+
+        val actionToRun = pendingVpnAction ?: return@rememberLauncherForActivityResult
         val prepareIntent = try {
             VpnService.prepare(context)
         } catch (_: Throwable) {
@@ -175,7 +219,7 @@ private fun FlowGuardRootApp(
         if (prepareIntent != null) {
             vpnPermissionLauncher.launch(prepareIntent)
         } else {
-            pendingAction = null
+            pendingVpnAction = null
             onDispatchServiceAction(actionToRun, true)
         }
     }
@@ -191,7 +235,8 @@ private fun FlowGuardRootApp(
                 ) != PackageManager.PERMISSION_GRANTED
 
             if (needsNotifPermission) {
-                pendingAction = action
+                pendingVpnAction = action
+                pendingLiveSpeedStart = false
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             } else {
                 val prepareIntent = try {
@@ -200,12 +245,51 @@ private fun FlowGuardRootApp(
                     null
                 }
                 if (prepareIntent != null) {
-                    pendingAction = action
+                    pendingVpnAction = action
                     vpnPermissionLauncher.launch(prepareIntent)
                 } else {
                     onDispatchServiceAction(action, true)
                 }
             }
+        }
+    }
+
+    val toggleStandaloneSpeedMeter: (Boolean) -> Unit = { enable ->
+        if (!enable) {
+            scope.launch {
+                rulesRepository.setStandaloneSpeedMeterEnabled(false)
+            }
+            onDispatchLiveSpeedAction(LiveSpeedService.ACTION_STOP)
+        } else {
+            val needsNotifPermission = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) != PackageManager.PERMISSION_GRANTED
+
+            if (needsNotifPermission) {
+                pendingVpnAction = null
+                pendingLiveSpeedStart = true
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                scope.launch {
+                    rulesRepository.setStandaloneSpeedMeterEnabled(true)
+                }
+                // Only start LiveSpeedService immediately if FlowGuard VPN/Shaper is OFF
+                // (otherwise it enters Standby and takes over automatically when VPN/Shaper turn off)
+                if (!networkMonitor.speedStats.value.isServiceRunning) {
+                    onDispatchLiveSpeedAction(LiveSpeedService.ACTION_START)
+                }
+            }
+        }
+    }
+
+    val toggleHideWhenOffline: (Boolean) -> Unit = { hide ->
+        scope.launch {
+            rulesRepository.setHideSpeedMeterWhenOffline(hide)
+        }
+        if (networkMonitor.speedStats.value.isSpeedMeterRunning) {
+            onDispatchLiveSpeedAction(LiveSpeedService.ACTION_UPDATE_SETTINGS)
         }
     }
 
@@ -261,7 +345,9 @@ private fun FlowGuardRootApp(
                             },
                             onReconnectEncryption = {
                                 onDispatchServiceAction(SpeedControlVpnService.ACTION_RECONNECT_ENCRYPTION, true)
-                            }
+                            },
+                            onToggleStandaloneSpeedMeter = toggleStandaloneSpeedMeter,
+                            onToggleHideWhenOffline = toggleHideWhenOffline
                         )
                     }
                     composable(FlowGuardRoute.APPS.route) {
@@ -294,11 +380,6 @@ private fun FlowGuardRootApp(
     }
 }
 
-/**
- * Floating Liquid Glass Bottom Navigation Bar:
- * A single translucent glossy glass droplet glides smoothly from Monitor <-> Apps
- * with fluid horizontal stretch & luminous top glass refraction during movement.
- */
 @Composable
 private fun FloatingLiquidGlassNavBar(
     currentRoute: String,
@@ -360,7 +441,6 @@ private fun FloatingLiquidGlassNavBar(
             .border(1.dp, dockBorder, CircleShape)
             .padding(innerPadding)
     ) {
-        // Gliding Liquid Glass Droplet Pill behind active tab
         Box(
             modifier = Modifier
                 .offset(x = lensOffsetX)

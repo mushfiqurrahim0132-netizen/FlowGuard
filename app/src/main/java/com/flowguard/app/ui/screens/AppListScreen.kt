@@ -1,7 +1,9 @@
 package com.flowguard.app.ui.screens
 
+import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.os.Build
 import android.util.LruCache
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -628,20 +630,50 @@ private fun loadUserApps(
     pm: PackageManager,
     selfPackage: String
 ): List<InstalledAppItem> {
-    val apps = pm.getInstalledApplications(PackageManager.GET_META_DATA)
-    val result = ArrayList<InstalledAppItem>(apps.size)
-    for (info in apps) {
-        if (info.packageName == selfPackage) continue
+    val byPackage = LinkedHashMap<String, InstalledAppItem>()
+
+    // Primary query using standard <queries> ACTION_MAIN/CATEGORY_LAUNCHER (standard manifest launcher query)
+    val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+    val activities = try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.queryIntentActivities(launcherIntent, PackageManager.ResolveInfoFlags.of(0L))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.queryIntentActivities(launcherIntent, 0)
+        }
+    } catch (_: Throwable) {
+        emptyList()
+    }
+
+    for (resolveInfo in activities) {
+        val pkg = resolveInfo.activityInfo?.packageName ?: continue
+        if (pkg == selfPackage || byPackage.containsKey(pkg)) continue
+        val label = try {
+            resolveInfo.loadLabel(pm).toString().ifBlank { pkg }
+        } catch (_: Throwable) {
+            pkg
+        }
+        byPackage[pkg] = InstalledAppItem(packageName = pkg, appName = label)
+    }
+
+    // Merge any visible user apps returned by PackageManager without duplicating
+    val visibleApps = try {
+        pm.getInstalledApplications(PackageManager.GET_META_DATA)
+    } catch (_: Throwable) {
+        emptyList()
+    }
+    for (info in visibleApps) {
+        if (info.packageName == selfPackage || byPackage.containsKey(info.packageName)) continue
         val isUserApp = (info.flags and ApplicationInfo.FLAG_SYSTEM) == 0
         val hasLauncher = pm.getLaunchIntentForPackage(info.packageName) != null
         if (!isUserApp && !hasLauncher) continue
-
         val label = try {
             pm.getApplicationLabel(info).toString().ifBlank { info.packageName }
         } catch (_: Throwable) {
             info.packageName
         }
-        result.add(InstalledAppItem(packageName = info.packageName, appName = label))
+        byPackage[info.packageName] = InstalledAppItem(packageName = info.packageName, appName = label)
     }
-    return result.sortedBy { it.appName.lowercase() }
+
+    return byPackage.values.sortedBy { it.appName.lowercase() }
 }
